@@ -9,7 +9,7 @@ import asyncio
 from connectivitizer import Client
 
 async def main():
-    async with Client("https://…/api/connectivitizer", api_key="czk_…", shared_key="czs_…") as client:
+    async with Client(api_key="czk_…", shared_key="czs_…") as client:
         session = await client.connect("living-room-lamp", ["api"])
         response = await session.fetch("api", "/state")
         print(response.status, await response.json())
@@ -31,7 +31,7 @@ The guide with complete examples: [https://connectivitizer.com/guides/python.md]
 
 | | |
 |---|---|
-| `Client(api_url, api_key=…, shared_key=…)` | Also `get_token=` (a coroutine function returning a `TokenResponse`) instead of `api_key`; `disable_direct=True` to always use the relay. Use it as `async with`, or call `close()`. |
+| `Client(api_key=…, shared_key=…)` | Also `get_token=` (a coroutine function returning a `TokenResponse`) instead of `api_key`; `disable_direct=True` to always use the relay. Use it as `async with`, or call `close()`. |
 | `await client.list_devices()` | The devices this application may reach: name, alias, online, and the services it may use. |
 | `await client.connect(device, services)` | Opens a session to a device by its name. |
 | `await session.fetch(service, path, method=, headers=, body=, timeout=)` | An HTTP request to the device's local service: `status`, `headers`, `await text()`, `await json()`, `await bytes()`, `async for chunk in chunks()`. |
@@ -40,16 +40,18 @@ The guide with complete examples: [https://connectivitizer.com/guides/python.md]
 | `session.info` | `mode`, `transport`, `end_to_end_encrypted`, `trust`, `peer_address`, `direct_failure_reason`. |
 | `await session.close()`, `await client.close()` | End the session, or everything. |
 
-Errors are `ConnectivitizerError` with a stable `code` (`E2E_SHARED_KEY_MISMATCH`, `DEVICE_OFFLINE`, `FORBIDDEN`, …; see [Error codes](https://connectivitizer.com/guides/errors.md)).
+Errors are `ConnectivitizerError` with a stable `code` (`E2E_SHARED_KEY_MISMATCH`, `DEVICE_OFFLINE`, `FORBIDDEN`, …; see [Error codes](https://connectivitizer.com/guides/errors.md)). `RATE_LIMITED` is never final: `error.retry_after` says in how many seconds to ask again.
 
-`await link_app(api_url, "Report service", on_prompt)` links a program to an account instead of giving it a key: the person approves in the web app and the program receives an API key of its own (`LINK_DENIED`, `LINK_EXPIRED` when not).
+A session does not depend on the connection to the platform: when that connection is lost, open sessions keep running, the client reconnects by itself and renews their leases over the new connection. Only a revocation or the end of a lease ends them.
+
+`await link_app("Report service", on_prompt)` links a program to an account instead of giving it a key: the person approves in the web app and the program receives an API key of its own (`LINK_DENIED`, `LINK_EXPIRED` when not).
 
 ## Device side
 
 ```python
 from connectivitizer import Agent
 
-agent = Agent(api_url, device_key="czd_…", name="nas", shared_key="czs_…",
+agent = Agent(device_key="czd_…", name="nas", shared_key="czs_…",
               services={"api": "127.0.0.1:8080"}, log=print)
 await agent.run()   # until await agent.stop(); reconnects by itself, raises when the key is revoked
 ```
@@ -64,7 +66,7 @@ A running device opens sessions to other devices over its own connection to the 
 - The device holds the other device's shared key. With several keys, the one named like the other device is used, else the only one, else the one named `default`.
 
 ```python
-agent = Agent(api_url, device_key="czd_…", name="hall-panel", shared_key="czs_…",
+agent = Agent(device_key="czd_…", name="hall-panel", shared_key="czs_…",
               services={"api": "127.0.0.1:8080"}, log=print)
 running = asyncio.ensure_future(agent.run())
 

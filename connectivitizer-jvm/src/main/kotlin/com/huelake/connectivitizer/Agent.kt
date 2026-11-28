@@ -1,5 +1,6 @@
 package com.huelake.connectivitizer
 
+import com.huelake.connectivitizer.internal.Backoff
 import com.huelake.connectivitizer.internal.Bytes
 import com.huelake.connectivitizer.internal.Capabilities
 import com.huelake.connectivitizer.internal.ConnectionModes
@@ -8,15 +9,18 @@ import com.huelake.connectivitizer.internal.DirectPath
 import com.huelake.connectivitizer.internal.E2eMethods
 import com.huelake.connectivitizer.internal.Grant
 import com.huelake.connectivitizer.internal.RelayPath
+import com.huelake.connectivitizer.internal.ReportQueue
 import com.huelake.connectivitizer.internal.Roles
 import com.huelake.connectivitizer.internal.Signaling
 import com.huelake.connectivitizer.internal.asList
+import com.huelake.connectivitizer.internal.libraryHello
 import com.huelake.connectivitizer.internal.long
 import com.huelake.connectivitizer.internal.map
 import com.huelake.connectivitizer.internal.peerReflexiveFor
 import com.huelake.connectivitizer.internal.string
 import com.huelake.connectivitizer.internal.strings
 import com.huelake.connectivitizer.internal.withTimeoutOr
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -30,6 +34,20 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CompletableFuture
 import java.util.function.Consumer
 import kotlin.random.Random
+
+/**
+ * Whether a failure ends the agent for good (protocol section 8.1). Only the login itself can say that the device's key
+ * is not valid; a signaling connection that does not take a token means logging in again, because a control plane node
+ * that cannot (yet) validate a token another node issued must not stop a fleet for good.
+ */
+private fun isFinal(code: String, loggedIn: Boolean): Boolean {
+    // A library the platform no longer accepts stays refused until it is updated.
+    if (code == ErrorCodes.DEVICE_REVOKED || code == ErrorCodes.IDENTITY_NOT_REGISTERED || code == ErrorCodes.PROTOCOL_UNSUPPORTED) return true
+    // The login's refusals: 401; 400 INVALID_REQUEST, a name that is not valid; 409 CONFLICT, the name belongs to an
+    // enrolled device. INVALID_REQUEST in reply to hello is not final: a stricter control plane must not stop a fleet.
+    return !loggedIn &&
+        (code == ErrorCodes.UNAUTHENTICATED || code == ErrorCodes.CREDENTIAL_REVOKED || code == ErrorCodes.INVALID_REQUEST || code == ErrorCodes.CONFLICT)
+}
 
 /**
  * The device side: keeps an outbound connection to the platform, and when an authorised application that
@@ -46,17 +64,19 @@ import kotlin.random.Random
  * the device key it logs in with has the right to connect.
  */
 class ConnectivitizerAgent private constructor(private val options: Builder) {
-    private val runtime = SdkRuntime("connectivitizer-agent")
+    internal val runtime = SdkRuntime("connectivitizer-agent")
     private val scope = runtime.scope
     private val platform = options.platform ?: Platform()
     private val api = PlatformApi(options.apiUrl, platform, scope)
-    private val grants = GrantVerifier(api) { nowSeconds() }
+    internal val grants = GrantVerifier(api, scope) { nowSeconds() }
     private val keys = options.keys.toList()
     private val services = options.services.mapValues { (_, value) -> parseTarget(value.first) to value.second }
     private val sessions = HashMap<String, TunnelSession>()
     private val candidates = HashMap<String, CompletableDeferred<ByteArray>>()
     private val fallbacks = HashMap<String, CompletableDeferred<String>>()
     private var signaling: Signaling? = null
+    /** `session.update` messages, also those waiting for the next connection or for the end of a `RATE_LIMITED` wait. */
+    private val reports = ReportQueue(scope) { signaling }
     private var deviceId: String? = null
     private var clockOffset = 0L
     @Volatile
@@ -73,16 +93,19 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
      * The calling half: the sessions this device opens. It runs on the device's thread and uses the device's
      * connection to the platform, its clock and its log.
      */
-    private val caller = ConnectivitizerClient.Builder(options.apiUrl).also {
+    internal val caller = ConnectivitizerClient.Builder(options.apiUrl).also {
         it.keys.addAll(keys)
         it.disableDirect = options.disableDirect
         it.stunServers = options.stunServers
         it.platform = platform
+        it.random = options.random
+        it.sleep = options.sleep
         it.attachment = DeviceAttachment(
             runtime,
             signaling = { currentSignaling() },
             current = { signaling },
             nowSeconds = { nowSeconds() },
+            grants = grants,
             opened = { sessionId ->
                 // Candidates that arrived before the platform's grant named the session were kept here as well.
                 candidates.remove(sessionId)
@@ -102,6 +125,9 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
         internal var agentVersion: String? = null
         internal var log: Consumer<String>? = null
         internal var platform: Platform? = null
+        /** For tests: the random source of the reconnect waits (never of keys), and how a wait is waited. */
+        internal var random: () -> Double = { Random.nextDouble() }
+        internal var sleep: (suspend (Long) -> Unit)? = null
 
         /** A device key of the workspace (`czd_…`). The first login under [name] creates the device. */
         fun deviceKey(value: String) = apply { deviceKey = value }
@@ -134,6 +160,9 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
 
     companion object {
         private const val PATH_TIMEOUT = 12_000L
+
+        @JvmStatic
+        fun builder() = Builder(ConnectivitizerDefaults.API_URL)
 
         @JvmStatic
         fun builder(apiUrl: String) = Builder(apiUrl)
@@ -220,6 +249,7 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
             try {
                 for (session in sessions.values.toList()) runCatching { session.close() }
                 caller.closeSessions()
+                reports.stop()
                 delay(50)
                 signaling?.close()
             } finally {
@@ -237,11 +267,17 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
     }
 
     private suspend fun runOnSdk() {
-        var backoff = 1_000L
+        val backoff = Backoff(options.random)
+        // Devices powered on together (after a power cut) must not log in in the same instant.
+        var wait = Backoff.deviceStartDelay(options.random)
         try {
             while (!stopped) {
+                pause(wait)
+                if (stopped) break
+                var loggedIn = false
                 try {
                     val token = api.deviceKeyToken(options.deviceKey!!, options.name!!, platform.description, options.agentVersion)
+                    loggedIn = true
                     deviceId = token.endpointId
                     token.serverTime?.let { clockOffset = it - System.currentTimeMillis() / 1000 }
                     val caps = arrayListOf(Capabilities.MUX_YAMUX, Capabilities.PATH_RELAY_WS, Capabilities.E2E_SHARED_KEY)
@@ -250,14 +286,20 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
                         "caps" to caps,
                         "agentVersion" to options.agentVersion,
                         "platform" to platform.description,
+                    ) + libraryHello() + mapOf(
                         "services" to services.map { (name, value) -> mapOf("name" to name, "protocol" to value.second, "compat" to false) },
                     )
                     val opened = Signaling.connect(platform, api.signalUrl, token.accessToken, hello, scope)
                     opened.welcome.long("serverTime")?.let { clockOffset = it - System.currentTimeMillis() / 1000 }
+                    // The keys grants may be signed with now: others are forgotten, a new one is fetched.
+                    grants.applyWelcome(opened.welcome["grantKeys"])
                     opened.onMessage = { onSignal(opened, it) }
                     signaling = opened
-                    backoff = 1_000
+                    backoff.reset()
                     connected.complete(Unit)
+                    // Sessions outlive a lost connection: what happened to them meanwhile is reported over the new one.
+                    reports.flush()
+                    caller.connectionEstablished()
                     log("connected to ${api.baseUrl} as device ${token.slug ?: options.name}; services: ${services.keys.joinToString(", ").ifEmpty { "(none)" }}")
 
                     val reason = select<String> {
@@ -266,32 +308,66 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
                     }
                     connected = CompletableDeferred()
                     if (stopped) break
-                    log("disconnected from the platform ($reason)")
-                    if (reason == ErrorCodes.DEVICE_REVOKED || reason == ErrorCodes.CREDENTIAL_REVOKED) {
+                    if (reason == ErrorCodes.DEVICE_REVOKED) throw ConnectivitizerException(reason, "This device was revoked.")
+                    if (reason == ErrorCodes.CREDENTIAL_REVOKED) {
+                        // The sessions end now; whether the device may still log in, the next login says.
                         for (session in sessions.values.toList()) runCatching { session.end(reason) }
                         caller.endAll(reason)
-                        throw ConnectivitizerException(reason, if (reason == ErrorCodes.DEVICE_REVOKED) "This device was revoked." else "The device key this device logs in with was revoked.")
                     }
-                } catch (e: ConnectivitizerException) {
-                    val final = setOf(ErrorCodes.DEVICE_REVOKED, ErrorCodes.CREDENTIAL_REVOKED, ErrorCodes.IDENTITY_NOT_REGISTERED, ErrorCodes.UNAUTHENTICATED, ErrorCodes.INVALID_REQUEST, ErrorCodes.CONFLICT)
-                    if (e.code in final) {
-                        log("the platform does not accept this device (${e.code})")
+                    // Another connection of this device took over: two agents started with the same name must not knock each
+                    // other off every second. Otherwise a fleet the control plane dropped all at once (a restart) spreads its
+                    // logins out.
+                    wait = if (reason == ErrorCodes.CONFLICT) backoff.conflict() else backoff.dropped()
+                    log("disconnected from the platform ($reason); reconnecting in ${(wait + 500) / 1000} s")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val code = codeOf(e, ErrorCodes.SIGNALING_UNAVAILABLE)
+                    if (isFinal(code, loggedIn)) {
+                        log(
+                            if (code == ErrorCodes.PROTOCOL_UNSUPPORTED) {
+                                "the platform needs a newer library (protocol revision ${(e as? ConnectivitizerException)?.minProtocol ?: "?"}): update com.huelake:connectivitizer-jvm"
+                            } else {
+                                "the platform does not accept this device ($code)"
+                            },
+                        )
+                        if (code == ErrorCodes.DEVICE_REVOKED || code == ErrorCodes.CREDENTIAL_REVOKED) {
+                            for (session in sessions.values.toList()) runCatching { session.end(code) }
+                            caller.endAll(code)
+                        }
                         throw e
                     }
-                    log("platform unavailable (${e.code}); retrying in ${backoff / 1000} s")
+                    // A token the signaling connection does not accept is simply not used again: the next attempt logs in
+                    // anew. Anything unexpected (an answer that makes no sense) is a passing failure too.
+                    wait = if (loggedIn && code == ErrorCodes.CONFLICT) backoff.conflict() else backoff.failed(Backoff.retryAfterOf(e))
+                    val detail = if (e is ConnectivitizerException) code else "$code: $e"
+                    log("platform unavailable ($detail); retrying in ${(wait + 500) / 1000} s")
                 }
-                if (stopped) break
-                // Waits a random time between half and the whole back-off. A fleet refused together (an outage, a restart, the platform
-                // shedding load) must not come back together: with only a little jitter it came back in waves 30 s apart that the
-                // platform could not take, with nothing to do in between.
-                withTimeoutOrNull(backoff / 2 + Random.nextLong(backoff / 2 + 1)) { stopSignal.await() }
-                backoff = minOf(backoff * 2, 30_000)
             }
         } finally {
             if (stopped) {
                 // The thread ends once stop() is through with it: closing the connection still runs there.
                 withContext(NonCancellable) { stopSignal.await() }
                 runtime.shutdown()
+            }
+        }
+    }
+
+    /** Waits before the next attempt; returns early when the agent is stopped. */
+    private suspend fun pause(millis: Long) {
+        if (millis <= 0) return
+        val sleep = options.sleep
+        if (sleep == null) {
+            withTimeoutOrNull(millis) { stopSignal.await() }
+        } else {
+            val sleeping = scope.async { sleep(millis) }
+            try {
+                select<Unit> {
+                    sleeping.onAwait { }
+                    stopSignal.onAwait { }
+                }
+            } finally {
+                sleeping.cancel()
             }
         }
     }
@@ -347,11 +423,8 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
         val sessionId = grant.jti
         try {
             val session = openPathAndEstablish(channel, offer, peer, grant)
-            sessions[sessionId] = session
-            val info = session.info
-            log("session $sessionId established with ${session.peer.name} (${info.mode}, ${info.trust}${info.peerAddress?.let { ", peer at $it" } ?: ""})")
-            report(mapOf("sid" to sessionId, "state" to "established", "mode" to info.mode, "trust" to info.trust, "transport" to info.transport))
-            scope.launch { watch(session) }
+            log("session $sessionId established with ${session.peer.name} (${session.info.mode}, ${session.info.trust}${session.info.peerAddress?.let { ", peer at $it" } ?: ""})")
+            adopt(session)
         } catch (e: Exception) {
             val code = codeOf(e)
             log("session $sessionId with $peerName failed ($code)")
@@ -386,7 +459,8 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
         fun parameters(path: ByteStream, mode: String, transport: String, relay: RelayPath? = null, peerAddress: String? = null, local: String? = null, remote: String? = null) =
             SessionParameters(
                 platform, scope, path, Roles.DEVICE, mode, transport, grantToken, grant, peerLabel, { nowSeconds() }, keys,
-                null, peerAddress, local, remote, relay, { grants.validateKnown(it, false) }, ::resolveService,
+                // A renewal signed with a key id not seen yet fetches the keys (at most once in 30 s), as an offer does.
+                null, peerAddress, local, remote, relay, { grants.validate(it, false) }, ::resolveService,
             )
 
         if (directPossible(grant, peer)) {
@@ -439,6 +513,18 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
         return target
     }
 
+    /**
+     * Takes an established session opened to this device into its care. The session runs on its own lease and path,
+     * whatever happens to the connection to the platform; its end is reported over the connection there is then.
+     * Runs on the SDK's thread.
+     */
+    internal fun adopt(session: TunnelSession) {
+        val info = session.info
+        sessions[info.sessionId] = session
+        report(mapOf("sid" to info.sessionId, "state" to "established", "mode" to info.mode, "trust" to info.trust, "transport" to info.transport))
+        scope.launch { watch(session) }
+    }
+
     private suspend fun watch(session: TunnelSession) {
         val reason = session.completion.await()
         sessions.remove(session.info.sessionId)
@@ -446,8 +532,5 @@ class ConnectivitizerAgent private constructor(private val options: Builder) {
         report(mapOf("sid" to session.info.sessionId, "state" to "ended", "error" to reason, "bytesSent" to session.bytesSent, "bytesReceived" to session.bytesReceived))
     }
 
-    private fun report(update: Map<String, Any?>) {
-        // Reporting is best effort.
-        runCatching { signaling?.takeIf { it.isOpen }?.send("session.update", update) }
-    }
+    private fun report(update: Map<String, Any?>) = reports.add(update)
 }

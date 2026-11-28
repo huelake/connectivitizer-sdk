@@ -21,6 +21,15 @@ internal sealed class SignalingClient : IAsyncDisposable
     private readonly TaskCompletionSource<string> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _receiveLoop;
     private long _nextId;
+
+    /// <summary>
+    /// Message types the control plane refused with <c>RATE_LIMITED</c>, and when (<see cref="Environment.TickCount64"/>)
+    /// one may be sent again (protocol section 8).
+    /// </summary>
+    private readonly ConcurrentDictionary<string, long> _notBefore = new(StringComparer.Ordinal);
+
+    /// <summary>How often a request refused with <c>RATE_LIMITED</c> is sent again after its <c>retryAfter</c>.</summary>
+    private const int RateLimitedRetries = 3;
     private int _disposed;
 
     /// <summary>Called for every message that is not the reply to a request made through <see cref="RequestAsync{TRequest}"/>.</summary>
@@ -31,7 +40,12 @@ internal sealed class SignalingClient : IAsyncDisposable
 
     public SignalWelcome? Welcome { get; private set; }
 
-    /// <summary>Connects, authenticates with the machine token and exchanges hello/welcome.</summary>
+    /// <summary>
+    /// Connects, authenticates with the machine token and exchanges hello/welcome. A refusal is a
+    /// <see cref="PlatformException"/>: <c>UNAUTHENTICATED</c> when the WebSocket request was answered
+    /// with 401, and with <see cref="PlatformException.RetryAfter"/> set when the control plane named a
+    /// delay (a 503 with <c>Retry-After</c>, or <c>retryAfter</c> in the <c>error</c> reply to hello).
+    /// </summary>
     public async Task ConnectAsync(Uri signalUrl, string accessToken, SignalHello hello, CancellationToken cancellationToken, string? gatewaySecret = null)
     {
         _socket.Options.SetRequestHeader("Authorization", "Bearer " + accessToken);
@@ -40,22 +54,95 @@ internal sealed class SignalingClient : IAsyncDisposable
             _socket.Options.SetRequestHeader(SignalingHeaders.GatewaySecret, gatewaySecret);
         }
         _socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+        // So that a refused WebSocket request tells its status and Retry-After.
+        _socket.Options.CollectHttpResponseDetails = true;
         try
         {
             await _socket.ConnectAsync(signalUrl, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is WebSocketException or IOException or HttpRequestException)
         {
-            throw new PlatformException(ErrorCodes.SignalingUnavailable, $"The signaling channel at {signalUrl} could not be reached.", ex);
+            throw _socket.HttpStatusCode switch
+            {
+                System.Net.HttpStatusCode.Unauthorized => new PlatformException(ErrorCodes.Unauthenticated, $"The signaling channel at {signalUrl} did not accept the access token.", ex),
+                System.Net.HttpStatusCode.ServiceUnavailable => new PlatformException(ErrorCodes.SignalingUnavailable, $"The signaling channel at {signalUrl} is busy.", ex)
+                {
+                    RetryAfter = RetryAfterHeader(_socket.HttpResponseHeaders),
+                },
+                _ => new PlatformException(ErrorCodes.SignalingUnavailable, $"The signaling channel at {signalUrl} could not be reached.", ex),
+            };
         }
 
         _receiveLoop = Task.Run(ReceiveLoopAsync);
-        SignalEnvelope reply = await RequestAsync(SignalTypes.Hello, hello, ProtocolJsonContext.Default.SignalHello, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+        SignalEnvelope reply = await RequestAsync(SignalTypes.Hello, WithLibrary(JsonSerializer.SerializeToElement(hello, ProtocolJsonContext.Default.SignalHello)),
+            HelloTimeout, cancellationToken).ConfigureAwait(false);
         Welcome = Read(reply, SignalTypes.Welcome, ProtocolJsonContext.Default.SignalWelcome);
     }
 
+    /// <summary>How long the control plane has to answer hello (protocol section 8.1: no welcome within 10 s is a failed attempt).</summary>
+    internal static readonly TimeSpan HelloTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>The hello with what this library says about itself: <c>sdk</c>, <c>sdkVersion</c> and <c>protocol</c>.</summary>
+    internal static JsonElement WithLibrary(JsonElement hello)
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var json = new Utf8JsonWriter(buffer))
+        {
+            json.WriteStartObject();
+            foreach (JsonProperty property in hello.EnumerateObject())
+            {
+                if (property.Name is not ("sdk" or "sdkVersion" or "protocol"))
+                {
+                    property.WriteTo(json);
+                }
+            }
+            json.WriteString("sdk", SdkInfo.Name);
+            json.WriteString("sdkVersion", SdkInfo.Version);
+            json.WriteNumber("protocol", SdkInfo.Protocol);
+            json.WriteEndObject();
+        }
+        using JsonDocument document = JsonDocument.Parse(buffer.WrittenMemory);
+        return document.RootElement.Clone();
+    }
+
+    private static TimeSpan? RetryAfterHeader(IReadOnlyDictionary<string, IEnumerable<string>>? headers)
+    {
+        if (headers is null)
+        {
+            return null;
+        }
+        foreach ((string name, IEnumerable<string> values) in headers)
+        {
+            if (name.Equals("Retry-After", StringComparison.OrdinalIgnoreCase)
+                && System.Net.Http.Headers.RetryConditionHeaderValue.TryParse(values.FirstOrDefault(), out System.Net.Http.Headers.RetryConditionHeaderValue? parsed))
+            {
+                return PlatformApi.RetryAfterOf(parsed);
+            }
+        }
+        return null;
+    }
+
     /// <summary>Sends a message and waits for the message that answers it. An <c>error</c> answer is thrown.</summary>
-    public async Task<SignalEnvelope> RequestAsync<TRequest>(string type, TRequest data, JsonTypeInfo<TRequest> typeInfo, TimeSpan timeout, CancellationToken cancellationToken)
+    public Task<SignalEnvelope> RequestAsync<TRequest>(string type, TRequest data, JsonTypeInfo<TRequest> typeInfo, TimeSpan timeout, CancellationToken cancellationToken)
+        => RequestAsync(type, JsonSerializer.SerializeToElement(data, typeInfo), timeout, cancellationToken);
+
+    private async Task<SignalEnvelope> RequestAsync(string type, JsonElement data, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await RequestOnceAsync(type, data, timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (PlatformException ex) when (ex.ErrorCode == ErrorCodes.RateLimited && attempt < RateLimitedRetries
+                && ex.RetryAfter is { } wait && wait <= TimeSpan.FromSeconds(30))
+            {
+                // Sent too often for now: SendAsync waits until the control plane takes this type again, then it goes again.
+            }
+        }
+    }
+
+    private async Task<SignalEnvelope> RequestOnceAsync(string type, JsonElement data, TimeSpan timeout, CancellationToken cancellationToken)
     {
         string id = Interlocked.Increment(ref _nextId).ToString();
         var pending = new TaskCompletionSource<SignalEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -70,7 +157,7 @@ internal sealed class SignalingClient : IAsyncDisposable
             }
             try
             {
-                await SendAsync(type, data, typeInfo, id, cancellationToken).ConfigureAwait(false);
+                await SendAsync(type, data, id, cancellationToken).ConfigureAwait(false);
             }
             catch (PlatformException) when (_closed.Task.IsCompleted)
             {
@@ -90,7 +177,12 @@ internal sealed class SignalingClient : IAsyncDisposable
             {
                 SignalError? error = reply.Data?.Deserialize(ProtocolJsonContext.Default.SignalError);
                 string code = error?.Code ?? ErrorCodes.InvalidRequest;
-                throw new PlatformException(code, error?.Message ?? $"The control plane refused '{type}' ({code}).");
+                TimeSpan? retryAfter = RetryAfterMember(reply.Data);
+                if (code == ErrorCodes.RateLimited)
+                {
+                    NoteRateLimited(type, retryAfter);
+                }
+                throw new PlatformException(code, error?.Message ?? $"The control plane refused '{type}' ({code}).") { RetryAfter = retryAfter, MinProtocol = MinProtocolMember(reply.Data) };
             }
             return reply;
         }
@@ -100,9 +192,38 @@ internal sealed class SignalingClient : IAsyncDisposable
         }
     }
 
-    public async Task SendAsync<T>(string type, T data, JsonTypeInfo<T> typeInfo, string? id = null, CancellationToken cancellationToken = default)
+    /// <summary>The <c>retryAfter</c> (seconds) of an <c>error</c>, which a control plane that is busy sends in reply to hello.</summary>
+    private static TimeSpan? RetryAfterMember(JsonElement? data)
+        => data is { ValueKind: JsonValueKind.Object } error && error.TryGetProperty("retryAfter", out JsonElement value)
+            && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out double seconds) && seconds > 0 && seconds < 24 * 3600
+            ? TimeSpan.FromSeconds(seconds)
+            : null;
+
+    /// <summary>The <c>minProtocol</c> of a <c>PROTOCOL_UNSUPPORTED</c> reply to hello: the revision the platform needs.</summary>
+    private static int? MinProtocolMember(JsonElement? data)
+        => data is { ValueKind: JsonValueKind.Object } error && error.TryGetProperty("minProtocol", out JsonElement value)
+            && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int revision) && revision > 0
+            ? revision
+            : null;
+
+    public Task SendAsync<T>(string type, T data, JsonTypeInfo<T> typeInfo, string? id = null, CancellationToken cancellationToken = default)
+        => SendAsync(type, JsonSerializer.SerializeToElement(data, typeInfo), id, cancellationToken);
+
+    /// <summary>The control plane refused a message of this type as too frequent: none goes out before <paramref name="retryAfter"/>.</summary>
+    private void NoteRateLimited(string type, TimeSpan? retryAfter)
     {
-        var envelope = new SignalEnvelope { Type = type, Id = id, Data = JsonSerializer.SerializeToElement(data, typeInfo) };
+        // Plus a random 0 to 25 %, so that the endpoints refused together do not come back together.
+        TimeSpan wait = (retryAfter ?? TimeSpan.FromSeconds(1)) * (1 + Random.Shared.NextDouble() / 4);
+        _notBefore[type] = Environment.TickCount64 + (long)Math.Min(wait.TotalMilliseconds, 3_600_000);
+    }
+
+    private async Task SendAsync(string type, JsonElement data, string? id, CancellationToken cancellationToken)
+    {
+        if (_notBefore.TryGetValue(type, out long notBefore) && notBefore - Environment.TickCount64 is var left && left > 0)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(left), cancellationToken).ConfigureAwait(false);
+        }
+        var envelope = new SignalEnvelope { Type = type, Id = id, Data = data };
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(envelope, ProtocolJsonContext.Default.SignalEnvelope);
         await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -168,6 +289,13 @@ internal sealed class SignalingClient : IAsyncDisposable
                 if (envelope.ReplyTo is { } replyTo && _pending.TryGetValue(replyTo, out TaskCompletionSource<SignalEnvelope>? waiter))
                 {
                     waiter.TrySetResult(envelope);
+                }
+                else if (envelope.Type == SignalTypes.Error && envelope.Data is { ValueKind: JsonValueKind.Object } refused
+                    && refused.TryGetProperty("code", out JsonElement refusedCode) && refusedCode.ValueKind == JsonValueKind.String && refusedCode.GetString() == ErrorCodes.RateLimited
+                    && refused.TryGetProperty("type", out JsonElement refusedType) && refusedType.ValueKind == JsonValueKind.String && refusedType.GetString() is { Length: > 0 } limitedType)
+                {
+                    // A message without an id (session.update, path.*) was refused: the next one of its type waits.
+                    NoteRateLimited(limitedType, RetryAfterMember(envelope.Data));
                 }
                 else if (OnMessage is { } handler)
                 {

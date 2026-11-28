@@ -17,6 +17,7 @@
 	<ItemGroup>
 		<InternalsVisibleTo Include="Huelake.Connectivitizer.Client.Tests" />
 		<InternalsVisibleTo Include="Huelake.Connectivitizer.Gateway" />
+		<InternalsVisibleTo Include="Huelake.Connectivitizer.Service.Tests" />
 	</ItemGroup>
 
 	<ItemGroup>

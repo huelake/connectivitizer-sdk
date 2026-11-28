@@ -63,8 +63,17 @@ public static class ErrorCodes
 
     /// <summary>The person refused to link the app.</summary>
     public const string LinkDenied = "LINK_DENIED";
+    /// <summary>
+    /// The endpoint's library implements a revision of the protocol the platform no longer accepts (<c>hello</c>'s
+    /// <c>protocol</c> below the platform's minimum, which the error's <c>minProtocol</c> names): update the library.
+    /// Final: the endpoint stops trying.
+    /// </summary>
+    public const string ProtocolUnsupported = "PROTOCOL_UNSUPPORTED";
     public const string SignalingTimeout = "SIGNALING_TIMEOUT";
     public const string SignalingUnavailable = "SIGNALING_UNAVAILABLE";
+
+    /// <summary>Too many requests of one kind in a short time; the answer carries <c>retryAfter</c> (HTTP: 429 and <c>Retry-After</c>).</summary>
+    public const string RateLimited = "RATE_LIMITED";
 
     // Local application on the device
     public const string TargetUnreachable = "TARGET_UNREACHABLE";

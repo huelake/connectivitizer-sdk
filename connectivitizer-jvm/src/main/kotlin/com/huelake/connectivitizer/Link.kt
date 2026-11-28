@@ -32,6 +32,12 @@ object Link {
      */
     @JvmStatic
     @JvmOverloads
+    suspend fun linkApp(client: String, onPrompt: (LinkPrompt) -> Unit, platformName: String? = null, platform: Platform = Platform()): LinkedApp =
+        linkApp(ConnectivitizerDefaults.API_URL, client, onPrompt, platformName, platform)
+
+    /** [linkApp] with the API named. */
+    @JvmStatic
+    @JvmOverloads
     suspend fun linkApp(apiUrl: String, client: String, onPrompt: (LinkPrompt) -> Unit, platformName: String? = null, platform: Platform = Platform()): LinkedApp {
         val runtime = SdkRuntime("connectivitizer-link")
         try {
@@ -41,9 +47,17 @@ object Link {
             onPrompt(LinkPrompt(link.string("verificationUrlComplete") ?: "", link.string("verificationUrl") ?: "", link.string("userCode") ?: "", expiresIn))
             val deadline = System.currentTimeMillis() + expiresIn * 1000
             val interval = ((link.long("interval") ?: 5).coerceIn(1, 30)) * 1000
+            var wait = interval
             while (System.currentTimeMillis() < deadline) {
-                delay(interval)
-                val answer = api.pollLink(link.string("deviceCode") ?: "")
+                delay(wait)
+                val answer = try {
+                    api.pollLink(link.string("deviceCode") ?: "").also { wait = interval }
+                } catch (e: ConnectivitizerException) {
+                    // Asked too often: never final; the next question waits as long as the API said.
+                    if (e.code != ErrorCodes.RATE_LIMITED) throw e
+                    wait = maxOf(interval, ((e.retryAfter ?: 0.0) * 1000).toLong())
+                    continue
+                }
                 val apiKey = answer.string("apiKey")
                 if (answer["status"] == "approved" && apiKey != null) {
                     return LinkedApp(apiKey, answer.string("workspaceId") ?: "", answer.string("workspaceName") ?: "", answer.string("client") ?: client, answer.string("credentialId") ?: "")
@@ -56,6 +70,10 @@ object Link {
     }
 
     /** [linkApp] for Java code that does not use coroutines. */
+    @JvmStatic
+    fun linkAppBlocking(client: String, onPrompt: Consumer<LinkPrompt>): LinkedApp = linkAppBlocking(ConnectivitizerDefaults.API_URL, client, onPrompt)
+
+    /** [linkAppBlocking] with the API named. */
     @JvmStatic
     fun linkAppBlocking(apiUrl: String, client: String, onPrompt: Consumer<LinkPrompt>): LinkedApp = runBlocking { linkApp(apiUrl, client, { onPrompt.accept(it) }) }
 }

@@ -4,6 +4,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { DEFAULT_API_URL } from '../core/api.js';
 import { type LinkPrompt, linkWith } from '../core/link.js';
 import { ConnectivitizerError, ErrorCodes } from '../core/errors.js';
 import { generateSharedKey } from '../core/noise.js';
@@ -13,7 +14,7 @@ import { type SecretPlace, type SecretWritten, checkSecretPlace, copySecret, wri
 import { StateDirectory, type WorkspaceLogin } from './state.js';
 import { type Reach, Workspace } from './workspace.js';
 
-export const DEFAULT_API_URL = 'https://api.connectivitizer.com/api/connectivitizer';
+export { DEFAULT_API_URL };
 
 type Json = Record<string, unknown>;
 
@@ -312,7 +313,6 @@ export class WorkspaceTools {
         inputSchema: {
           type: 'object',
           properties: {
-            apiUrl: { type: 'string', description: `The API of the installation. Default: ${DEFAULT_API_URL}` },
             name: { type: 'string', description: 'The name this program gets in the workspace, e.g. "Assistant on my laptop".' },
             again: { type: 'boolean', description: 'Sign in anew although a sign-in exists, e.g. for another workspace.' },
           },

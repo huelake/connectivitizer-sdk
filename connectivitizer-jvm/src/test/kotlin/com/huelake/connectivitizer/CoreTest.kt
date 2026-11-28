@@ -37,6 +37,15 @@ import kotlin.test.assertTrue
 
 /** The layers of a session on their own: the shared-key channel, multiplexing, KCP over a bad link. */
 class CoreTest {
+    @Test
+    fun `without an API URL the default one is used`() {
+        assertEquals("https://api.connectivitizer.com/api/connectivitizer", ConnectivitizerDefaults.API_URL)
+        assertEquals(ConnectivitizerDefaults.API_URL, ConnectivitizerClient.builder().apiUrl)
+        assertEquals(ConnectivitizerDefaults.API_URL, ConnectivitizerAgent.builder().apiUrl)
+        assertEquals("http://localhost:9021/api", ConnectivitizerClient.builder("http://localhost:9021/api").apiUrl)
+        assertEquals("http://localhost:9021/api", ConnectivitizerAgent.builder("http://localhost:9021/api").apiUrl)
+    }
+
     private fun vector(name: String): Map<String, Any?> = Json.parse(File(System.getProperty("connectivitizer.vectors"), name).readText()).asMap()!!
 
     private val random = SecureRandom()
@@ -241,7 +250,7 @@ class CoreTest {
     @Test
     fun onlyARefusalTheApiNamesIsPassedOn() = runBlocking {
         class Answering(private val status: Int, private val body: String) : Platform() {
-            override suspend fun fetch(url: String, method: String, headers: Map<String, String>, body: String?, scope: CoroutineScope) = status to this.body
+            override suspend fun fetch(url: String, method: String, headers: Map<String, String>, body: String?, scope: CoroutineScope) = ApiAnswer(status, this.body)
         }
         // What a proxy says while the API restarts must not make a device give up.
         for ((status, body, code) in listOf(

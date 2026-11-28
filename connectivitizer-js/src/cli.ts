@@ -8,7 +8,7 @@ import { WorkspaceTools } from './node/tools.js';
 
 const HELP = `connectivitizer - manage a Connectivitizer workspace from the command line, or let an AI client do it
 
-  connectivitizer login [--api <url>] [--name <name>]    sign in through the browser (an admin of the workspace approves)
+  connectivitizer login [--name <name>]                  sign in through the browser (an admin of the workspace approves)
   connectivitizer status | logout
 
   connectivitizer devices                                 the devices, their services and keys

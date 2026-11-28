@@ -57,6 +57,10 @@ export const ErrorCodes = {
   InvalidRequest: 'INVALID_REQUEST',
   NotFound: 'NOT_FOUND',
   Conflict: 'CONFLICT',
+  /** Too many requests of one kind in a short time. Never final: `retryAfter` says when to send it again. */
+  RateLimited: 'RATE_LIMITED',
+  /** This library is too old for the platform (`minProtocol` names the revision it needs): update it. Final. */
+  ProtocolUnsupported: 'PROTOCOL_UNSUPPORTED',
 
   // Local application on the device
   TargetUnreachable: 'TARGET_UNREACHABLE',
@@ -71,10 +75,22 @@ export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | (string &
 export class ConnectivitizerError extends Error {
   readonly code: ErrorCode;
 
-  constructor(code: ErrorCode, message?: string, options?: { cause?: unknown }) {
+  /** Seconds the control plane asked to wait before trying again (`Retry-After`, or `retryAfter` in an `error` reply), when it named any. */
+  readonly retryAfter?: number;
+
+  /** For `PROTOCOL_UNSUPPORTED`: the revision of the protocol the platform needs. Update the library. */
+  readonly minProtocol?: number;
+
+  constructor(code: ErrorCode, message?: string, options?: { cause?: unknown; retryAfter?: number; minProtocol?: number }) {
     super(message ?? code, options);
     this.name = 'ConnectivitizerError';
     this.code = code;
+    if (options?.retryAfter !== undefined && Number.isFinite(options.retryAfter) && options.retryAfter > 0) {
+      this.retryAfter = options.retryAfter;
+    }
+    if (options?.minProtocol !== undefined && Number.isInteger(options.minProtocol) && options.minProtocol > 0) {
+      this.minProtocol = options.minProtocol;
+    }
   }
 }
 

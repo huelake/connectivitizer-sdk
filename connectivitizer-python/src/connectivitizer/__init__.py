@@ -5,7 +5,7 @@ Calling side::
 
     from connectivitizer import Client
 
-    async with Client(api_url, api_key="czk_...", shared_key="czs_...") as client:
+    async with Client(api_key="czk_...", shared_key="czs_...") as client:
         session = await client.connect("living-room-lamp", ["api"])
         response = await session.fetch("api", "/state")
         print(response.status, await response.json())
@@ -15,7 +15,7 @@ Device side::
 
     from connectivitizer import Agent
 
-    agent = Agent(api_url, device_key="czd_...", name="nas", shared_key="czs_...", services={"api": "127.0.0.1:8080"})
+    agent = Agent(device_key="czd_...", name="nas", shared_key="czs_...", services={"api": "127.0.0.1:8080"})
     await agent.run()
 """
 
@@ -42,7 +42,7 @@ def new_shared_key() -> str:
     return generate_shared_key()
 
 
-__version__ = "1.0.59"
+__version__ = "1.1.5"
 
 __all__ = [
     "Agent",

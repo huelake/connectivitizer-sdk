@@ -1,1 +1,1 @@
-rootProject.name = "connectivitizer"
+rootProject.name = "connectivitizer-jvm"

@@ -25,12 +25,21 @@ public sealed class DeviceUiException(string message) : Exception(message);
 /// <list type="bullet">
 /// <item>it listens on the loopback address only, on a port the system picks;</item>
 /// <item>every request needs a secret of this run. The address to open carries it once and trades it for a
-/// cookie that is not sent along with requests from other sites;</item>
-/// <item><c>Host</c> has to be this server's own address (a foreign name pointing at 127.0.0.1 is refused),
-/// and a request that says it comes from another site (<c>Origin</c>, <c>Sec-Fetch-Site</c>) is refused;</item>
-/// <item>the device's page may load nothing from the network but its own device (Content-Security-Policy),
-/// as in the app, and cannot set cookies.</item>
+/// cookie that is not sent along with requests from other sites. Cookies do not tell ports apart, so the
+/// cookie is named after this server's port: a second <c>cz ui</c> running at the same time sets its own
+/// and does not overwrite this one;</item>
+/// <item><c>Host</c> has to be this server's own address (a foreign name pointing at 127.0.0.1 is refused);</item>
+/// <item>a request has to come from this server's own pages or straight from the address bar. To a browser
+/// every port of 127.0.0.1 is the same site, so a page served on another port (by another program, or by
+/// another user of this machine) can make it send requests here, cookie included. They are refused by what
+/// the browser says about where they come from: <c>Sec-Fetch-Site</c> has to be <c>same-origin</c> or
+/// <c>none</c>, and <c>Origin</c> and <c>Referer</c>, where sent, have to be this server;</item>
+/// <item>every answer from the device carries a Content-Security-Policy, as in the app: its pages may load
+/// nothing from the network but their own device, also a page the entry page navigates to. The device
+/// cannot set cookies.</item>
 /// </list>
+/// What remains: the browser sends the cookie to whatever else listens on 127.0.0.1 as well (cookies ignore
+/// ports). The secret is good for this server and this run only.
 /// End-to-end encryption ends in this process; the last step to the browser is loopback on the same machine.
 /// </summary>
 public sealed class DeviceUiViewer : IAsyncDisposable
@@ -40,7 +49,6 @@ public sealed class DeviceUiViewer : IAsyncDisposable
 
     private const int MaxHeadBytes = 64 * 1024;
     private const int MaxManifestBytes = 64 * 1024;
-    private const string CookieName = "cz_ui";
     private const string HostPrefix = "/.cz-host/";
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(2);
 
@@ -113,6 +121,7 @@ public sealed class DeviceUiViewer : IAsyncDisposable
         _listener.Start();
         LocalEndPoint = (IPEndPoint)_listener.LocalEndpoint;
         _authority = $"127.0.0.1:{LocalEndPoint.Port}";
+        CookieName = $"cz_ui_{LocalEndPoint.Port}";
         _acceptLoop = Task.Run(AcceptLoopAsync);
     }
 
@@ -121,6 +130,9 @@ public sealed class DeviceUiViewer : IAsyncDisposable
 
     /// <summary>The address to open in the browser. It carries this run's secret; nothing else is accepted first.</summary>
     public Uri LaunchUrl => new($"http://{_authority}{HostPrefix}open?t={_token}");
+
+    /// <summary>The name of this server's cookie. Each server has its own: a browser sends cookies to every port of a host alike.</summary>
+    internal string CookieName { get; }
 
     /// <summary>
     /// Asks the device for its manifest. Throws <see cref="DeviceUiException"/> when the device brings no screen
@@ -249,11 +261,20 @@ public sealed class DeviceUiViewer : IAsyncDisposable
         {
             return "This address is not served here.";
         }
-        if (request.Header("Origin") is { } origin && !string.Equals(origin, $"http://{_authority}", StringComparison.OrdinalIgnoreCase))
+        // Another port of 127.0.0.1 is the same site to a browser (SameSite lets the cookie through) but not the
+        // same origin. Only this server's own pages and the address bar ("none") are taken.
+        string origin = $"http://{_authority}";
+        if (request.Header("Origin") is { } from && !string.Equals(from, origin, StringComparison.OrdinalIgnoreCase))
         {
             return "Requests from other sites are not accepted.";
         }
-        if (string.Equals(request.Header("Sec-Fetch-Site"), "cross-site", StringComparison.OrdinalIgnoreCase))
+        if (request.Header("Sec-Fetch-Site") is { } site && !site.Equals("same-origin", StringComparison.OrdinalIgnoreCase) && !site.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Requests from other sites are not accepted.";
+        }
+        // A browser that sends no Sec-Fetch-Site still names the page a request comes from, unless that page hides it.
+        if (request.Header("Referer") is { } referer && !referer.Equals(origin, StringComparison.OrdinalIgnoreCase)
+            && !referer.StartsWith(origin + "/", StringComparison.OrdinalIgnoreCase))
         {
             return "Requests from other sites are not accepted.";
         }
@@ -269,7 +290,7 @@ public sealed class DeviceUiViewer : IAsyncDisposable
         return null;
     }
 
-    private static string? CookieValue(string? header)
+    private string? CookieValue(string? header)
     {
         if (header is null)
         {
@@ -381,7 +402,9 @@ public sealed class DeviceUiViewer : IAsyncDisposable
                 answer.Append(name).Append(": ").Append(value).Append("\r\n");
             }
         }
-        answer.Append(CommonHeaders()).Append("\r\n");
+        // Every answer gets the page's policy, not only the entry page: a page the device navigates to (or an SVG,
+        // which is a document too) may load no more from the network than the entry page.
+        answer.Append(PageHeaders()).Append(CommonHeaders()).Append("\r\n");
         await browser.WriteAsync(Encoding.Latin1.GetBytes(answer.ToString()), _stop.Token).ConfigureAwait(false);
 
         long? length = long.TryParse(response.Header("Content-Length"), NumberStyles.None, CultureInfo.InvariantCulture, out long parsed) ? parsed : null;
@@ -400,9 +423,13 @@ public sealed class DeviceUiViewer : IAsyncDisposable
 
     private string CommonHeaders() => "Connection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n";
 
-    /// <summary>The page may talk to its device (this server) and to nothing else, and nobody may frame it.</summary>
+    /// <summary>
+    /// The page talks to its device through this server and may load from https: (the person's own servers, a
+    /// CDN, map tiles), as in the app; nobody may frame it. Camera, microphone and location are left to the
+    /// browser, which asks the person; the screen is never shared.
+    /// </summary>
     private string PageHeaders() =>
-        $"Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src data:; connect-src 'self' ws://{_authority}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\n";
+        $"Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: https:; media-src data: blob: https:; font-src data: https:; connect-src 'self' ws://{_authority} https: wss:; frame-src https:; worker-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nPermissions-Policy: camera=(self), microphone=(self), geolocation=(self), display-capture=()\r\n";
 
     /// <summary>The page with <c>window.connectivitizer</c> defined before any of its own scripts run.</summary>
     internal static byte[] WithShim(byte[] page)

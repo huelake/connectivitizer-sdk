@@ -1,11 +1,11 @@
 # Connectivitizer SDK for the JVM (Java, Kotlin, Android)
 
-`com.huelake:connectivitizer`: reach a service on a device behind NAT from Java, Kotlin or an Android app, and run a device on the JVM. Sessions are encrypted end to end with a key only the device and the application hold; they run peer to peer when the networks allow it and through the Connectivitizer relay when they do not.
+`com.huelake:connectivitizer-jvm`: reach a service on a device behind NAT from Java, Kotlin or an Android app, and run a device on the JVM. Sessions are encrypted end to end with a key only the device and the application hold; they run peer to peer when the networks allow it and through the Connectivitizer relay when they do not.
 
 It speaks the same protocol as the .NET library, `cz`, the TypeScript and Python SDKs and the ESP32 library.
 
 ```kotlin
-ConnectivitizerClient.builder(apiUrl).apiKey("czk_…").sharedKey("czs_…").build().use { client ->
+ConnectivitizerClient.builder().apiKey("czk_…").sharedKey("czs_…").build().use { client ->
     val session = client.connect("living-room-lamp", listOf("api"))
     println(session.fetch("api", "/state").text())
     println(session.info.mode)   // "direct" or "e2e-relay"
@@ -16,23 +16,41 @@ From Java: `connectBlocking` / `connectAsync` (a `CompletableFuture`), `session.
 
 ## Install
 
-From Maven Central; the latest version is shown on [central.sonatype.com](https://central.sonatype.com/artifact/com.huelake/connectivitizer).
+From the Connectivitizer Maven repository, `https://packages.connectivitizer.com/maven` (not Maven Central); the latest version is the `<release>` in [maven-metadata.xml](https://packages.connectivitizer.com/maven/com/huelake/connectivitizer-jvm/maven-metadata.xml).
 
 ```kotlin
-// build.gradle.kts
+// build.gradle.kts (in an Android project: settings.gradle.kts, inside dependencyResolutionManagement)
+repositories {
+    // com.huelake comes from the Connectivitizer repository only.
+    exclusiveContent {
+        forRepository { maven { url = uri("https://packages.connectivitizer.com/maven") } }
+        filter { includeGroup("com.huelake") }
+    }
+    mavenCentral()
+}
+
 dependencies {
-    implementation("com.huelake:connectivitizer:<version>")
+    implementation("com.huelake:connectivitizer-jvm:<version>")
 }
 ```
 
 ```xml
 <!-- pom.xml -->
+<repositories>
+    <repository>
+        <id>connectivitizer</id>
+        <url>https://packages.connectivitizer.com/maven</url>
+    </repository>
+</repositories>
+
 <dependency>
     <groupId>com.huelake</groupId>
-    <artifactId>connectivitizer</artifactId>
+    <artifactId>connectivitizer-jvm</artifactId>
     <version><!-- version --></version>
 </dependency>
 ```
+
+Errors are `ConnectivitizerException` with a stable `code`. `RATE_LIMITED` is never final: `retryAfter` says in how many seconds to ask again. A session does not depend on the connection to the platform: when that connection is lost, open sessions keep running, the client reconnects by itself and renews their leases over the new connection. Only a revocation or the end of a lease ends them.
 
 Java 11 bytecode; Android 9 (API 28) or newer. The only dependency is `kotlinx-coroutines-core`. Building needs a JDK from 17 to 24 for Gradle (the toolchain is 17).
 
@@ -44,7 +62,7 @@ A running device opens sessions to other devices over its own connection to the 
 - The device holds the other device's shared key. With several keys, the one named like the other device is used, else the only one, else the one named `default`.
 
 ```kotlin
-val agent = ConnectivitizerAgent.builder(apiUrl).deviceKey("czd_…").name("hall-panel").sharedKey("czs_…")
+val agent = ConnectivitizerAgent.builder().deviceKey("czd_…").name("hall-panel").sharedKey("czs_…")
     .service("api", "127.0.0.1:8080").log { println(it) }.build()
 coroutineScope {
     val running = launch { agent.run() }

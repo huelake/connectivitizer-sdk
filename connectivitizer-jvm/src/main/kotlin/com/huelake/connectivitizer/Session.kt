@@ -77,7 +77,11 @@ internal class SessionParameters(
     val localCandidatesHash: String? = null,
     val remoteCandidatesHash: String? = null,
     val relay: RelayPath? = null,
-    val validateRenewedGrant: ((String) -> GrantValidation)? = null,
+    /**
+     * Device side: verifies a renewed grant. A grant signed with a key id the device does not know yet makes it fetch
+     * the control plane's keys (protocol section 11.6), so this may wait on the network; the session does not wait for it.
+     */
+    val validateRenewedGrant: (suspend (String) -> GrantValidation)? = null,
     /** Device side: (host, port) of a service, or the error code that refuses it. */
     val resolveService: ((String, PeerInfo) -> Any)? = null,
 )
@@ -329,14 +333,14 @@ class TunnelSession internal constructor(
                     return
                 }
                 val lease = message.map("lease")
-                if (lease != null && parameters.role == Roles.DEVICE) lease.string("grant")?.let { handleLeaseRenewal(it) }
+                if (lease != null && parameters.role == Roles.DEVICE) lease.string("grant")?.let { scope.launch { runCatching { handleLeaseRenewal(it) } } }
             }
         } catch (e: Exception) {
             // The mux reports why the session ended.
         }
     }
 
-    private fun handleLeaseRenewal(token: String) {
+    private suspend fun handleLeaseRenewal(token: String) {
         val renewed = parameters.validateRenewedGrant?.invoke(token)?.grantOrNull ?: return
         val original = parameters.grant
         // A renewal may only prolong this very session for the same two endpoints; it cannot widen anything.

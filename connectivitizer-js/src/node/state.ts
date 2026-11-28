@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { ServiceOptions } from '../core/agent.js';
-import { PlatformApi, type TokenResponse } from '../core/api.js';
+import { DEFAULT_API_URL, PlatformApi, type TokenResponse } from '../core/api.js';
 import { type SharedKey, parseSharedKey } from '../core/noise.js';
 import type { Platform } from '../core/platform.js';
 import { EndpointIdentity, type TrustedIdentity, TrustStore, normalizeFingerprint } from './certificates.js';
@@ -22,6 +22,12 @@ const DEVICE_FILE = 'device.json';
 const AUTH_KEY_FILE = 'auth.key.pem';
 const SERVICES_FILE = 'services.json';
 const WORKSPACE_FILE = 'workspace.json';
+
+/** What `enrollDevice` may be told beyond the token and the name. */
+export interface EnrollOptions {
+  platform?: Platform;
+  agentVersion?: string;
+}
 
 /** What `cz device login` or `cz device enroll` recorded about this machine as a device. */
 export interface DeviceRegistration {
@@ -210,13 +216,12 @@ const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').up
  * does: the login key and the identity are made here, and only their public halves and proofs
  * of possession are sent. Records the result in the state directory.
  */
-export async function enrollDevice(
-  state: StateDirectory,
-  apiUrl: string,
-  enrollmentToken: string,
-  name: string,
-  options: { platform?: Platform; agentVersion?: string } = {},
-): Promise<DeviceRegistration> {
+export async function enrollDevice(state: StateDirectory, enrollmentToken: string, name: string, options?: EnrollOptions): Promise<DeviceRegistration>;
+export async function enrollDevice(state: StateDirectory, apiUrl: string | undefined, enrollmentToken: string, name: string, options?: EnrollOptions): Promise<DeviceRegistration>;
+export async function enrollDevice(state: StateDirectory, ...rest: unknown[]): Promise<DeviceRegistration> {
+  // With an API URL in front, the fourth argument is the name; without one it is the options.
+  const [given, enrollmentToken, name, options = {}] = (typeof rest[2] === 'string' ? rest : [undefined, ...rest]) as [string | undefined, string, string, EnrollOptions?];
+  const apiUrl = given || DEFAULT_API_URL;
   const platform = options.platform ?? nodePlatform();
   const authKey = state.loadOrCreateAuthKey();
   const identity = state.loadOrCreateIdentity(name);

@@ -10,10 +10,17 @@
 //   CZ_LOOPBACK=true      offer loopback addresses (both endpoints on one machine)
 //   CZ_HELLO_PATH, CZ_ECHO_PATH, CZ_WS_PATH, CZ_BLOB_PATH   paths of the device's application
 //   CZ_BLOB_BYTES         additionally download this many bytes
+//   CZ_BROWSER=true       use the browser entry point (dist/browser.js) with this runtime's own fetch and WebSocket,
+//                         which send no request headers on a WebSocket either: credentials go as subprotocols
+//   CZ_SSE_PATH           also read this path as server-sent events and report them with their arrival times
 //   CZ_HOLD_SECONDS       keep the session open this long and report how it ended
 
 import { createHash, randomBytes } from 'node:crypto';
-import { ConnectivitizerError, StateDirectory, createClient } from '../dist/index.js';
+import * as node from '../dist/index.js';
+import * as browser from '../dist/browser.js';
+
+const { ConnectivitizerError, StateDirectory } = node;
+const inBrowserMode = process.env.CZ_BROWSER === 'true';
 
 const env = (name, fallback) => {
   const value = process.env[name];
@@ -41,14 +48,16 @@ let client;
 try {
   const device = env('CZ_DEVICE', 'home-pc');
   const service = env('CZ_SERVICE', 'api');
-  client = createClient({
-    apiUrl: env('CZ_API_URL'),
-    auth: { apiKey: env('CZ_API_KEY') },
-    sharedKey: process.env.CZ_SHARED_KEY || undefined,
-    ...certificates(),
-    disableDirect: process.env.CZ_DIRECT === 'none',
-    node: { includeLoopback: process.env.CZ_LOOPBACK === 'true' },
-  });
+  client = inBrowserMode
+    ? browser.createClient({ apiUrl: env('CZ_API_URL'), auth: { apiKey: env('CZ_API_KEY') }, sharedKey: env('CZ_SHARED_KEY') })
+    : node.createClient({
+        apiUrl: env('CZ_API_URL'),
+        auth: { apiKey: env('CZ_API_KEY') },
+        sharedKey: process.env.CZ_SHARED_KEY || undefined,
+        ...certificates(),
+        disableDirect: process.env.CZ_DIRECT === 'none',
+        node: { includeLoopback: process.env.CZ_LOOPBACK === 'true' },
+      });
 
   if (process.env.CZ_LIST_DEVICES === 'true') {
     // What an app shows its user to choose from.
@@ -113,6 +122,16 @@ try {
     }
     const seconds = Math.max((Date.now() - started) / 1000, 0.001);
     report.blob = { bytes: received, sha256: hash.digest('hex'), milliseconds: Date.now() - started, megabytesPerSecond: Math.round((received / 1024 / 1024 / seconds) * 100) / 100 };
+  }
+
+  // 4. Optionally a stream of server-sent events, read as it arrives.
+  if (process.env.CZ_SSE_PATH) {
+    const started = Date.now();
+    const response = await session.fetch(service, process.env.CZ_SSE_PATH, { headers: { Accept: 'text/event-stream' } });
+    report.events = [];
+    for await (const event of node.serverSentEvents(response)) {
+      report.events.push({ ...event, afterMilliseconds: Date.now() - started });
+    }
   }
 
   report.bytesSent = session.bytesSent;

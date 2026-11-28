@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { PlatformApi } from '../src/core/api.js';
+import { DEFAULT_API_URL, PlatformApi } from '../src/core/api.js';
 import { base64Decode, base64Encode, base64UrlEncode, concat, utf8Decode, utf8Encode } from '../src/core/bytes.js';
 import { Kcp } from '../src/core/direct/kcp.js';
 import { ConnectivitizerError, ErrorCodes } from '../src/core/errors.js';
@@ -24,6 +24,13 @@ async function readAll(stream: ByteStream): Promise<Uint8Array> {
     parts.push(chunk);
   }
 }
+
+test('without an API URL the default one is used', () => {
+  const platform = {} as Platform;
+  assert.equal(DEFAULT_API_URL, 'https://api.connectivitizer.com/api/connectivitizer');
+  assert.equal(new PlatformApi(undefined, platform).baseUrl, `${DEFAULT_API_URL}/`);
+  assert.equal(new PlatformApi('http://localhost:9021/api/connectivitizer/', platform).baseUrl, 'http://localhost:9021/api/connectivitizer/');
+});
 
 test('text and base64 helpers agree with the runtime', () => {
   for (const text of ['', 'plain', 'Grüße aus Köln', '日本語', 'emoji 🙂 and a lone \ud800 surrogate']) {

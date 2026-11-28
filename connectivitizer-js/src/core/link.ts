@@ -1,4 +1,4 @@
-import { PlatformApi } from './api.js';
+import { type LinkTokenResponse, PlatformApi } from './api.js';
 import { ConnectivitizerError, ErrorCodes } from './errors.js';
 import type { Platform } from './platform.js';
 import { delay } from './streams.js';
@@ -18,7 +18,7 @@ export interface LinkPrompt {
 
 export interface LinkOptions {
   /** Base URL of the Connectivitizer API. */
-  apiUrl: string;
+  apiUrl?: string;
 
   /** The name the app appears under in the workspace, e.g. `Lamp app`. */
   client: string;
@@ -71,12 +71,24 @@ export async function linkWith(platform: Pick<Platform, 'fetch'>, options: LinkO
 
   const deadline = Date.now() + link.expiresIn * 1000;
   const interval = Math.min(Math.max(link.interval, 1), 30) * 1000;
+  let wait = interval;
   while (Date.now() < deadline) {
-    await delay(interval);
+    await delay(wait);
     if (options.signal?.aborted) {
       throw new ConnectivitizerError(ErrorCodes.LinkExpired, 'Linking was cancelled.');
     }
-    const answer = await api.pollLink(link.deviceCode);
+    let answer: LinkTokenResponse;
+    try {
+      answer = await api.pollLink(link.deviceCode);
+      wait = interval;
+    } catch (error) {
+      // Asked too often: never final; the next question waits as long as the API said.
+      if (error instanceof ConnectivitizerError && error.code === ErrorCodes.RateLimited) {
+        wait = Math.max(interval, (error.retryAfter ?? 0) * 1000);
+        continue;
+      }
+      throw error;
+    }
     if (answer.status === 'approved' && answer.apiKey) {
       return {
         apiKey: answer.apiKey,

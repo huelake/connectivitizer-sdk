@@ -8,7 +8,7 @@ namespace Huelake.Connectivitizer.Client.Platform;
 /// </summary>
 /// <example>
 /// <code>
-/// LinkTokenResponse linked = await AppLinking.LinkAsync(api, "Lamp app", link =>
+/// LinkTokenResponse linked = await AppLinking.LinkAsync("Lamp app", link =>
 /// {
 ///     Console.WriteLine($"Open {link.VerificationUrlComplete} and check the code {link.UserCode}");
 ///     return Task.CompletedTask;
@@ -26,6 +26,11 @@ public static class AppLinking
     /// <param name="prompt">Shows the person where to go: opens a browser, prints the address, draws a QR code.</param>
     /// <returns>The API key and the workspace it belongs to. The key is returned this once and never again.</returns>
     /// <exception cref="PlatformException"><see cref="ErrorCodes.LinkDenied"/> when the person refused, <see cref="ErrorCodes.LinkExpired"/> when nobody decided in time.</exception>
+    public static Task<LinkTokenResponse> LinkAsync(string client, Func<LinkStartResponse, Task> prompt, string? platform = null, HttpClient? http = null,
+        CancellationToken cancellationToken = default) =>
+        LinkAsync(ConnectivitizerDefaults.ApiUrl, client, prompt, platform, http, cancellationToken);
+
+    /// <inheritdoc cref="LinkAsync(string, Func{LinkStartResponse, Task}, string?, HttpClient?, CancellationToken)"/>
     public static async Task<LinkTokenResponse> LinkAsync(Uri apiUrl, string client, Func<LinkStartResponse, Task> prompt, string? platform = null, HttpClient? http = null,
         CancellationToken cancellationToken = default)
     {

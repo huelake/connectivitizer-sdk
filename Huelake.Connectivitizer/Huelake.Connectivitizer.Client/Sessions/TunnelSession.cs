@@ -66,8 +66,12 @@ internal sealed record TunnelSessionParameters
     /// <summary>Set for relayed sessions, so that lease renewals also reach the relay.</summary>
     public RelayPath? Relay { get; init; }
 
-    /// <summary>Device side: verifies a renewed grant offline (signature, audience, lease).</summary>
-    public Func<string, GrantValidation>? ValidateRenewedGrant { get; init; }
+    /// <summary>
+    /// Device side: verifies a renewed grant (signature, audience, lease). Offline as long as the key it is signed
+    /// with is known; a new key is fetched (protocol section 11.6), so a renewal does not hold up the session's
+    /// control messages.
+    /// </summary>
+    public Func<string, CancellationToken, Task<GrantValidation>>? ValidateRenewedGrant { get; init; }
 
     /// <summary>Device side: the local service configuration.</summary>
     public IServiceDirectory? Services { get; init; }
@@ -293,6 +297,11 @@ public sealed class TunnelSession : IAsyncDisposable
             throw new InvalidOperationException("Only the initiating endpoint opens service streams.");
         }
 
+        if (_completion.Task.IsCompleted)
+        {
+            throw new TunnelException(ErrorCodes.SessionClosed, "The session is closed.");
+        }
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         timeout.CancelAfter(ServiceOpenTimeout);
 
@@ -304,6 +313,12 @@ public sealed class TunnelSession : IAsyncDisposable
         catch (IOException ex)
         {
             throw new TunnelException(ErrorCodes.SessionClosed, "The session is closed.", ex);
+        }
+        // Not the caller's cancellation: the session ended meanwhile (it stops before the multiplexer is closed) or the open timed out.
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TunnelException(ErrorCodes.SessionClosed,
+                _stop.IsCancellationRequested ? "The session is closed." : $"Opening service '{service}' timed out.", ex);
         }
 
         try
@@ -384,7 +399,8 @@ public sealed class TunnelSession : IAsyncDisposable
                 }
                 if (message.Lease is { } lease && _parameters.Role == SessionRoles.Device)
                 {
-                    HandleLeaseRenewal(lease.GrantToken);
+                    // Verifying may have to fetch the control plane's keys: that does not stop the next message from being read.
+                    _ = HandleLeaseRenewalAsync(lease.GrantToken);
                 }
             }
         }
@@ -393,9 +409,22 @@ public sealed class TunnelSession : IAsyncDisposable
         }
     }
 
-    private void HandleLeaseRenewal(string token)
+    private async Task HandleLeaseRenewalAsync(string token)
     {
-        if (_parameters.ValidateRenewedGrant?.Invoke(token) is not { Grant: { } renewed })
+        if (_parameters.ValidateRenewedGrant is not { } validate)
+        {
+            return;
+        }
+        GrantValidation validation;
+        try
+        {
+            validation = await validate(token, _stop.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            return;
+        }
+        if (validation is not { Grant: { } renewed })
         {
             return;
         }

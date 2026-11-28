@@ -1,9 +1,9 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Security.Cryptography;
 using Huelake.Connectivitizer.Client.Identity;
 using Huelake.Connectivitizer.Client.Platform;
+using Huelake.Connectivitizer.Client.Security;
 using Huelake.Connectivitizer.Client.Sessions;
 using Huelake.Connectivitizer.Client.State;
 using Huelake.Connectivitizer.Protocol;
@@ -16,10 +16,13 @@ namespace Huelake.Connectivitizer.Client;
 /// </summary>
 public static class AgentHost
 {
-    public static string Version { get; } =
-        typeof(AgentHost).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0.0.0";
+    public static string Version => SdkInfo.Version;
 
     /// <summary>Enrolls this machine. Generates both device keys locally and stores them in <paramref name="state"/>.</summary>
+    public static Task<DeviceRegistration> EnrollAsync(StateDirectory state, string enrollmentToken, string name, CancellationToken cancellationToken = default) =>
+        EnrollAsync(state, ConnectivitizerDefaults.ApiUrl, enrollmentToken, name, cancellationToken);
+
+    /// <inheritdoc cref="EnrollAsync(StateDirectory, string, string, CancellationToken)"/>
     public static async Task<DeviceRegistration> EnrollAsync(StateDirectory state, Uri apiUrl, string enrollmentToken, string name, CancellationToken cancellationToken = default)
     {
         if (state.LoadDevice() is { } existing)
@@ -49,6 +52,10 @@ public static class AgentHost
     /// The first login under a name creates the device in the workspace; the same key and name
     /// later are that device again. Nothing is generated: the key is all the platform is given.
     /// </summary>
+    public static Task<DeviceRegistration> LoginWithDeviceKeyAsync(StateDirectory state, string deviceKey, string name, CancellationToken cancellationToken = default) =>
+        LoginWithDeviceKeyAsync(state, ConnectivitizerDefaults.ApiUrl, deviceKey, name, cancellationToken);
+
+    /// <inheritdoc cref="LoginWithDeviceKeyAsync(StateDirectory, string, string, CancellationToken)"/>
     public static async Task<DeviceRegistration> LoginWithDeviceKeyAsync(StateDirectory state, Uri apiUrl, string deviceKey, string name, CancellationToken cancellationToken = default)
     {
         if (state.LoadDevice() is { } existing && (existing.DeviceKey is null || existing.Name != name))
@@ -75,7 +82,8 @@ public static class AgentHost
 
     /// <summary>Creates an agent from the enrollment or device key, identity, shared keys, trust and services found in <paramref name="state"/>.</summary>
     /// <param name="direct">How to attempt direct connections; null reads <see cref="DirectSettings.FromEnvironment"/>.</param>
-    public static ConnectivitizerAgent Create(StateDirectory state, Action<string>? log = null, bool allowPlatformIntroducedPeers = false, DirectSettings? direct = null)
+    /// <param name="extraSharedKey">A shared key used next to the stored ones, for this agent only (cz agent run --shared-key).</param>
+    public static ConnectivitizerAgent Create(StateDirectory state, Action<string>? log = null, bool allowPlatformIntroducedPeers = false, DirectSettings? direct = null, SharedKey? extraSharedKey = null)
     {
         direct ??= DirectSettings.FromEnvironment();
         DeviceRegistration registration = state.LoadDevice()
@@ -90,7 +98,7 @@ public static class AgentHost
             DeviceName = byKey ? registration.Name : null,
             // An enrolled device always has a certificate; one that logs in with a device key has one only if it was created.
             Identity = byKey && !state.HasIdentity ? null : state.LoadIdentity(),
-            SharedKeys = state.LoadSharedKeys(),
+            SharedKeys = extraSharedKey is null ? state.LoadSharedKeys() : [.. state.LoadSharedKeys(), extraSharedKey],
             Trust = state.OpenTrustStore(),
             Services = state.LoadServices(),
             AllowPlatformIntroducedPeers = allowPlatformIntroducedPeers,

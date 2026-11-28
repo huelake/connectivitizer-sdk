@@ -43,7 +43,9 @@ class DeviceCallsTest {
         val connections = Channel<StreamWebSocket>(Channel.UNLIMITED)
         val bearers = CopyOnWriteArrayList<String>()
 
-        override suspend fun fetch(url: String, method: String, headers: Map<String, String>, body: String?, scope: CoroutineScope): Pair<Int, String> = when {
+        override suspend fun fetch(url: String, method: String, headers: Map<String, String>, body: String?, scope: CoroutineScope): ApiAnswer = answer(url, headers).let { ApiAnswer(it.first, it.second) }
+
+        private fun answer(url: String, headers: Map<String, String>): Pair<Int, String> = when {
             url.endsWith("v1/auth/device-key/token") -> 200 to """{"accessToken":"device-token","endpointId":"dev-1","workspaceId":"w-1","slug":"here"}"""
             url.endsWith("v1/devices") -> {
                 bearers.add(headers["Authorization"] ?: "")

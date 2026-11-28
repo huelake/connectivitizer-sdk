@@ -80,8 +80,11 @@ export interface SessionParameters {
   remoteCandidatesHash?: string;
   /** Relayed sessions: so that lease renewals also reach the relay. */
   relay?: RelayPath;
-  /** Device side: verifies a renewed grant with the keys already known. */
-  validateRenewedGrant?: (token: string) => GrantValidation;
+  /**
+   * Device side: verifies a renewed grant. A grant signed with a key id the device does not know yet makes it fetch the
+   * control plane's keys (protocol section 11.6), so this may wait on the network; the session does not wait for it.
+   */
+  validateRenewedGrant?: (token: string) => GrantValidation | Promise<GrantValidation>;
   /** Device side: the local service configuration. */
   resolveService?: (service: string, peer: PeerInfo) => ServiceResolution;
   nowSeconds: () => number;
@@ -401,7 +404,7 @@ export class TunnelSession {
           return;
         }
         if (message.lease && this.parameters.role === Roles.Device) {
-          this.handleLeaseRenewal(message.lease.grant);
+          void this.handleLeaseRenewal(message.lease.grant).catch(() => undefined);
         }
       }
     } catch {
@@ -409,8 +412,8 @@ export class TunnelSession {
     }
   }
 
-  private handleLeaseRenewal(token: string): void {
-    const renewed = this.parameters.validateRenewedGrant?.(token).grant;
+  private async handleLeaseRenewal(token: string): Promise<void> {
+    const renewed = (await this.parameters.validateRenewedGrant?.(token))?.grant;
     const original = this.parameters.grant;
     // A renewal may only prolong this very session for the same two endpoints; it cannot widen anything.
     if (renewed && renewed.jti === original.jti && renewed.ws === original.ws && renewed.ini.id === original.ini.id

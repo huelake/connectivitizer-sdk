@@ -1,6 +1,7 @@
 package com.huelake.connectivitizer
 
 import com.huelake.connectivitizer.internal.Addresses
+import com.huelake.connectivitizer.internal.Backoff
 import com.huelake.connectivitizer.internal.ChunkQueue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -108,6 +109,12 @@ class UdpSocket internal constructor(private val channel: DatagramChannel, val p
     }
 }
 
+/** An answer of the Connectivitizer API. Header names are lower case. */
+internal class ApiAnswer(val status: Int, val text: String, val headers: Map<String, String> = emptyMap())
+
+/** How long connecting to the platform (TCP and TLS) may take before the attempt counts as failed. */
+private const val CONNECT_TIMEOUT_MS = 15_000
+
 /**
  * What the SDK needs from the machine it runs on: TCP and TLS sockets, UDP, the system's random source, and
  * this machine's own addresses for direct sessions. Nothing here has to be configured; an application never
@@ -134,14 +141,29 @@ open class Platform @JvmOverloads constructor(
         val port = if (uri.port > 0) uri.port else if (secure) 443 else 80
         val socket = try {
             withContext(Dispatchers.IO) {
+                val name = host.trim('[', ']')
+                // Without a limit, a connection the network swallows would hold the attempt for minutes.
+                val plain = Socket().apply { connect(InetSocketAddress(name, port), CONNECT_TIMEOUT_MS) }
                 if (secure) {
-                    val tls = (sslSocketFactory ?: SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(host.trim('[', ']'), port) as SSLSocket
+                    val tls = try {
+                        (sslSocketFactory ?: SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(plain, name, port, true) as SSLSocket
+                    } catch (e: IOException) {
+                        plain.close()
+                        throw e
+                    }
                     // Java checks the certificate chain but not the name unless asked to.
                     tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
-                    tls.startHandshake()
+                    try {
+                        tls.soTimeout = CONNECT_TIMEOUT_MS
+                        tls.startHandshake()
+                        tls.soTimeout = 0
+                    } catch (e: IOException) {
+                        tls.close()
+                        throw e
+                    }
                     tls
                 } else {
-                    Socket(host.trim('[', ']'), port)
+                    plain
                 }.apply { tcpNoDelay = true }
             }
         } catch (e: IOException) {
@@ -152,11 +174,11 @@ open class Platform @JvmOverloads constructor(
         return Triple(SocketStream(socket, scope), authority, target)
     }
 
-    /** An HTTP request to the Connectivitizer API: status and body text. */
-    internal open suspend fun fetch(url: String, method: String, headers: Map<String, String>, body: String?, scope: CoroutineScope): Pair<Int, String> {
+    /** An HTTP request to the Connectivitizer API: status, body text and headers. */
+    internal open suspend fun fetch(url: String, method: String, headers: Map<String, String>, body: String?, scope: CoroutineScope): ApiAnswer {
         val (stream, host, target) = openUrl(url, scope)
         val response = Http.request({ stream }, host, target, method, headers, body?.toByteArray(Charsets.UTF_8))
-        return response.status to response.text()
+        return ApiAnswer(response.status, response.text(), response.headers)
     }
 
     /** Opens a WebSocket with request headers. A refusal the server names is thrown with its code. */
@@ -173,6 +195,7 @@ open class Platform @JvmOverloads constructor(
                 else -> ErrorCodes.RELAY_REJECTED
             }
             throw ConnectivitizerException(code, "The server refused the connection (HTTP ${e.status}${named?.let { ", $it" } ?: ""}).")
+                .withRetryAfter(if (e.status == 503) Backoff.parseRetryAfter(e.headers["retry-after"]) else null)
         } catch (e: Throwable) {
             runCatching { stream.close() }
             throw e

@@ -1,6 +1,6 @@
 {
   "name": "@huelake/connectivitizer-react-native",
-  "version": "1.0.59",
+  "version": "1.1.5",
   "description": "Connectivitizer for React Native apps: reach services on devices behind NAT, end-to-end encrypted, peer to peer or relayed. Brings the native UDP and network access peer-to-peer sessions need.",
   "license": "MIT",
   "author": "Huelake Software Solutions UG (haftungsbeschränkt) <info@huelake.com>",
@@ -25,12 +25,13 @@
     "build",
     "android/build.gradle",
     "android/src",
+    "ios",
     "expo-module.config.json",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/stamp-version.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "prepack": "npm run build"
   },

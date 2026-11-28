@@ -1,7 +1,7 @@
 {
   "name": "@huelake/connectivitizer",
-  "version": "1.0.59",
-  "description": "Connectivitizer SDK for Node.js and React Native: reach services on devices behind NAT, end-to-end encrypted, relayed or peer to peer.",
+  "version": "1.1.5",
+  "description": "Connectivitizer SDK for Node.js and React Native (and, as a relay-only fallback, browsers): reach services on devices behind NAT, end-to-end encrypted, relayed or peer to peer.",
   "license": "MIT",
   "author": "Huelake Software Solutions UG (haftungsbeschränkt) <info@huelake.com>",
   "homepage": "https://connectivitizer.com",
@@ -30,6 +30,10 @@
       "types": "./dist/react-native.d.ts",
       "default": "./dist/react-native.js"
     },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
     "./package.json": "./package.json"
   },
   "bin": {
@@ -44,7 +48,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/stamp-version.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.json && node --test \"build-test/test/**/*.test.js\"",
     "prepack": "npm run build"

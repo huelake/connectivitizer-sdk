@@ -142,6 +142,12 @@ public sealed record SignalWelcome
 
     /// <summary>The control plane's clock (Unix seconds), for endpoints without one of their own.</summary>
     [JsonPropertyName("serverTime")] public long? ServerTime { get; init; }
+
+    /// <summary>
+    /// The <c>kid</c>s grants may currently be signed with (section 11.6): an endpoint forgets every other key it cached,
+    /// and fetches the JWKS document when one of these is new to it. Null from control planes that predate key rotation.
+    /// </summary>
+    [JsonPropertyName("grantKeys")] public string[]? GrantKeys { get; init; }
 }
 
 public sealed record SignalServicesSync

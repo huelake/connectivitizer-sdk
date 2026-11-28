@@ -11,8 +11,8 @@ namespace Huelake.Connectivitizer.Client;
 
 public sealed class ConnectivitizerClientOptions
 {
-    /// <summary>Base URL of the Connectivitizer API, e.g. <c>https://api.connectivitizer.com/api/connectivitizer</c>.</summary>
-    public required Uri ApiUrl { get; init; }
+    /// <summary>Base URL of the Connectivitizer API.</summary>
+    public Uri ApiUrl { get; init; } = ConnectivitizerDefaults.ApiUrl;
 
     /// <summary>The application's API key (<c>czk_…</c>). Either this or <see cref="TokenProvider"/> is needed.</summary>
     public string? ApiKey { get; init; }
@@ -102,6 +102,15 @@ public sealed class ConnectivitizerClientOptions
     internal Action<string>? Opened { get; init; }
 
     internal Action<string>? Log { get; init; }
+
+    /// <summary>Tests: the random numbers (0 to 1) the waits between attempts to connect are drawn with.</summary>
+    internal Func<double>? Random { get; init; }
+
+    /// <summary>Tests: how the client waits before an attempt to connect. <see cref="Task.Delay(TimeSpan, CancellationToken)"/> by default.</summary>
+    internal Func<TimeSpan, CancellationToken, Task>? Delay { get; init; }
+
+    /// <summary>Tests: the clock that tells how much of a wait has passed already.</summary>
+    internal TimeProvider? Time { get; init; }
 }
 
 /// <summary>
@@ -137,6 +146,18 @@ public sealed class ConnectivitizerClient : IAsyncDisposable
     private int _requesting;
     private int _disposed;
 
+    /// <summary>A token the signaling channel does not take is replaced by a new login this many times within one call.</summary>
+    private const int SignalingTokenAttempts = 3;
+
+    // When the next attempt to connect may start (protocol section 8.1). The client connects when it needs to: the first
+    // time at once, after a failed attempt or a lost connection not before its back-off is over.
+    private readonly object _backoffLock = new();
+    private readonly ReconnectBackoff _backoff;
+    private readonly TimeProvider _time;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private (long Since, TimeSpan Wait)? _retryAfter;
+    private Task _lossNoted = Task.CompletedTask;
+
     public ConnectivitizerClient(ConnectivitizerClientOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
@@ -150,6 +171,9 @@ public sealed class ConnectivitizerClient : IAsyncDisposable
         }
         _api = new PlatformApi(options.ApiUrl, options.HttpClient);
         _grants = new GrantVerifier(_api);
+        _backoff = new ReconnectBackoff(options.Random);
+        _time = options.Time ?? TimeProvider.System;
+        _delay = options.Delay ?? Task.Delay;
         _tcpListener = options.Signaling is not null ? options.TcpListener
             : !options.DisableDirect && options.DirectTransports.HasFlag(DirectTransports.Tcp) ? new TcpDirectListener(options.TcpListenPort) : null;
     }
@@ -468,7 +492,9 @@ public sealed class ConnectivitizerClient : IAsyncDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_options.Signaling is { } current)
         {
-            return _signaling = await current(cancellationToken).ConfigureAwait(false);
+            _signaling = await current(cancellationToken).ConfigureAwait(false);
+            _grants.Learn(_signaling.Welcome?.GrantKeys);
+            return _signaling;
         }
         await _signalingGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -479,36 +505,102 @@ public sealed class ConnectivitizerClient : IAsyncDisposable
             }
             if (_signaling is not null)
             {
+                // The loss is on record (with when it happened) before the next attempt asks how long to wait.
+                await _lossNoted.ConfigureAwait(false);
                 await _signaling.DisposeAsync().ConfigureAwait(false);
                 _signaling = null;
             }
 
-            // The gateway does not register its identity as the application's: it is not the application.
-            TokenResponse token = _options.TokenProvider is { } provider
-                ? await provider(cancellationToken).ConfigureAwait(false)
-                : await _api.GetCredentialTokenAsync(_options.ApiKey!, _options.GatewaySecret is null ? _options.Identity : null, cancellationToken).ConfigureAwait(false);
-            var signaling = new SignalingClient { OnMessage = OnSignalAsync };
-            try
+            for (int attempt = 1; ; attempt++)
             {
-                await signaling.ConnectAsync(_api.SignalUrl, token.AccessToken,
-                    new SignalHello
+                await WaitForTurnAsync(cancellationToken).ConfigureAwait(false);
+                bool loggedIn = false;
+                try
+                {
+                    // The gateway does not register its identity as the application's: it is not the application.
+                    TokenResponse token = _options.TokenProvider is { } provider
+                        ? await provider(cancellationToken).ConfigureAwait(false)
+                        : await _api.GetCredentialTokenAsync(_options.ApiKey!, _options.GatewaySecret is null ? _options.Identity : null, cancellationToken).ConfigureAwait(false);
+                    loggedIn = true;
+                    var signaling = new SignalingClient { OnMessage = OnSignalAsync };
+                    try
                     {
-                        Capabilities = LocalCapabilities.For(_options.DisableDirect, _options.DirectTransports, certificate: CertificateIdentity is not null, sharedKey: _options.SharedKeys.Count > 0),
-                        Fingerprint = CertificateIdentity?.Fingerprint,
-                    },
-                    cancellationToken, _options.GatewaySecret).ConfigureAwait(false);
+                        await signaling.ConnectAsync(_api.SignalUrl, token.AccessToken,
+                            new SignalHello
+                            {
+                                Capabilities = LocalCapabilities.For(_options.DisableDirect, _options.DirectTransports, certificate: CertificateIdentity is not null, sharedKey: _options.SharedKeys.Count > 0),
+                                Fingerprint = CertificateIdentity?.Fingerprint,
+                            },
+                            cancellationToken, _options.GatewaySecret).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await signaling.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                    lock (_backoffLock)
+                    {
+                        _backoff.Welcomed();
+                        _retryAfter = null;
+                    }
+                    _signaling = signaling;
+                    // The keys grants may be signed with now (protocol section 11.6).
+                    _grants.Learn(signaling.Welcome?.GrantKeys);
+                    _lossNoted = NoteLossAsync(signaling);
+                    return signaling;
+                }
+                catch (PlatformException ex) when (loggedIn || ex.ErrorCode is not (ErrorCodes.Unauthenticated or ErrorCodes.CredentialRevoked or ErrorCodes.DeviceRevoked))
+                {
+                    // Not before the back-off (or the delay the control plane asked for) is over, also for the next call.
+                    lock (_backoffLock)
+                    {
+                        _retryAfter = (_time.GetTimestamp(), _backoff.Failed(ex.RetryAfter));
+                    }
+                    // A token the signaling channel did not take may be one a control plane node cannot validate yet: it is
+                    // discarded and the login repeated. Only the login itself refusing the application is final.
+                    if (loggedIn && ex.ErrorCode == ErrorCodes.Unauthenticated && attempt < SignalingTokenAttempts)
+                    {
+                        continue;
+                    }
+                    throw;
+                }
             }
-            catch
-            {
-                await signaling.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
-            _signaling = signaling;
-            return signaling;
         }
         finally
         {
             _signalingGate.Release();
+        }
+    }
+
+    /// <summary>Waits until the back-off of the last failed attempt or lost connection is over.</summary>
+    private async Task WaitForTurnAsync(CancellationToken cancellationToken)
+    {
+        TimeSpan left;
+        lock (_backoffLock)
+        {
+            left = _retryAfter is { } pending ? pending.Wait - _time.GetElapsedTime(pending.Since) : TimeSpan.Zero;
+        }
+        if (left > TimeSpan.Zero)
+        {
+            await _delay(left, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// A connection that had reached welcome was lost: the next one is not made before a random 1 to 5 s (15 to 30 s
+    /// when another connection took over with <c>CONFLICT</c>), so that applications the control plane dropped
+    /// together do not all come back in the same instant.
+    /// </summary>
+    private async Task NoteLossAsync(SignalingClient signaling)
+    {
+        string reason = await signaling.Closed.ConfigureAwait(false);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        lock (_backoffLock)
+        {
+            _retryAfter = (_time.GetTimestamp(), reason == ErrorCodes.Conflict ? _backoff.Conflict() : _backoff.Lost());
         }
     }
 
@@ -584,7 +676,9 @@ public sealed class ConnectivitizerClient : IAsyncDisposable
         {
             while (!session.Completion.IsCompleted)
             {
-                long remaining = session.LeaseExpiresAt - DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                // In milliseconds: the lease ends on a whole second, and counting from the whole second before now made
+                // the remaining time look up to a second longer than it is (with a short lease, too long to wait).
+                double remaining = session.LeaseExpiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
                 var delay = TimeSpan.FromSeconds(Math.Max(remaining / 2.0, 1));
                 Task finished = await Task.WhenAny(session.Completion, Task.Delay(delay, _stop.Token)).ConfigureAwait(false);
                 if (finished == session.Completion)

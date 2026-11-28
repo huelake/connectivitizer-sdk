@@ -61,6 +61,10 @@ class ErrorCodes:
     INVALID_REQUEST = "INVALID_REQUEST"
     NOT_FOUND = "NOT_FOUND"
     CONFLICT = "CONFLICT"
+    RATE_LIMITED = "RATE_LIMITED"
+    """Too many requests of one kind in a short time. Never final: ``retry_after`` says when to send it again."""
+    PROTOCOL_UNSUPPORTED = "PROTOCOL_UNSUPPORTED"
+    """This library is too old for the platform (``min_protocol`` names the revision it needs): update it. Final."""
 
     # Local application on the device
     TARGET_UNREACHABLE = "TARGET_UNREACHABLE"
@@ -69,9 +73,14 @@ class ErrorCodes:
 class ConnectivitizerError(Exception):
     """Every failure of the SDK. ``code`` is one of :class:`ErrorCodes`, or a code the platform added since."""
 
-    def __init__(self, code: str, message: str | None = None) -> None:
+    def __init__(self, code: str, message: str | None = None, retry_after: float | None = None, min_protocol: int | None = None) -> None:
         super().__init__(message or code)
         self.code = code
+        self.min_protocol = min_protocol if isinstance(min_protocol, int) and not isinstance(min_protocol, bool) and min_protocol > 0 else None
+        """For ``PROTOCOL_UNSUPPORTED``: the revision of the protocol the platform needs. Update the library."""
+        self.retry_after = retry_after if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and retry_after > 0 else None
+        """Seconds the control plane asked to wait before trying again (``Retry-After``, or ``retryAfter`` in an
+        ``error`` reply), when it named any."""
 
 
 def code_of(error: BaseException, fallback: str = ErrorCodes.SESSION_CLOSED) -> str:

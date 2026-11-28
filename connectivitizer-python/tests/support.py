@@ -52,6 +52,9 @@ class StubSignaling:
     def send(self, message_type: str, data: Dict[str, Any]) -> None:
         self.sent.append((message_type, data))
 
+    def held_back_for(self, message_type: str) -> float:
+        return 0.0
+
     async def request(self, message_type: str, data: Dict[str, Any], timeout: float) -> Dict[str, Any]:
         self.requests.append((message_type, data))
         reply: asyncio.Future = new_future()

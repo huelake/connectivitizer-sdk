@@ -55,6 +55,11 @@ object ErrorCodes {
     const val INVALID_REQUEST = "INVALID_REQUEST"
     const val NOT_FOUND = "NOT_FOUND"
     const val CONFLICT = "CONFLICT"
+    /** Too many requests of one kind in a short time. Never final: [ConnectivitizerException.retryAfter] says when to send it again. */
+    const val RATE_LIMITED = "RATE_LIMITED"
+
+    /** This library is too old for the platform ([ConnectivitizerException.minProtocol] names the revision it needs): update it. Final. */
+    const val PROTOCOL_UNSUPPORTED = "PROTOCOL_UNSUPPORTED"
 
     // Local application on the device
     const val TARGET_UNREACHABLE = "TARGET_UNREACHABLE"
@@ -67,7 +72,19 @@ object ErrorCodes {
  * `fetchBlocking`, ...) declare nothing, so a checked exception could not be caught by its type there.
  */
 class ConnectivitizerException(val code: String, message: String? = null, cause: Throwable? = null) :
-    RuntimeException(message ?: code, cause)
+    RuntimeException(message ?: code, cause) {
+    /** Seconds the control plane asked to wait before trying again (`Retry-After`, or `retryAfter` in an `error` reply), when it named any. */
+    var retryAfter: Double? = null
+        internal set
+
+    internal fun withRetryAfter(seconds: Double?) = apply { retryAfter = seconds?.takeIf { it > 0 && it.isFinite() } }
+
+    /** For `PROTOCOL_UNSUPPORTED`: the revision of the protocol the platform needs. Update the library. */
+    var minProtocol: Int? = null
+        internal set
+
+    internal fun withMinProtocol(revision: Int?) = apply { minProtocol = revision?.takeIf { it > 0 } }
+}
 
 /** The code of an error, or [fallback] for anything that is not a [ConnectivitizerException]. */
 internal fun codeOf(error: Throwable, fallback: String = ErrorCodes.SESSION_CLOSED): String =

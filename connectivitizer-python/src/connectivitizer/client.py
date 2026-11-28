@@ -13,14 +13,17 @@ from .errors import ConnectivitizerError, ErrorCodes, code_of
 from .grants import Capabilities, ConnectionModes, E2eMethods, Grant, Roles, e2e_method_of
 from .noise import SharedKey, parse_shared_key
 from .platform import Platform
+from .reconnect import Backoff, retry_after_of
 from .relay_path import RelayPath
 from .session import ConnectionInfo, SessionParameters, TunnelSession
-from .signaling import Envelope, SignalingClient
+from .signaling import Envelope, ReportQueue, SignalingClient, library_hello
 from .streams import fail, new_future, settle, settled_within, spawn, with_timeout
 
 ANSWER_TIMEOUT = 15.0
 DIRECT_BUDGET = 3.0
 """How long a direct path is looked for before the relay is used instead."""
+FINAL_LOGIN_CODES = (ErrorCodes.UNAUTHENTICATED, ErrorCodes.CREDENTIAL_REVOKED, ErrorCodes.DEVICE_REVOKED)
+"""Login refusals after which an application stops reconnecting (protocol section 8.1)."""
 
 SharedKeys = Union[str, SharedKey, Sequence[SharedKey], None]
 
@@ -44,7 +47,7 @@ class ConnectivitizerClient:
 
     ::
 
-        async with ConnectivitizerClient(api_url, api_key="czk_...", shared_key="czs_...") as client:
+        async with ConnectivitizerClient(api_key="czk_...", shared_key="czs_...") as client:
             session = await client.connect("living-room-lamp", ["api"])
             response = await session.fetch("api", "/state")
             print(response.status, await response.json(), session.info.mode)
@@ -52,7 +55,7 @@ class ConnectivitizerClient:
 
     def __init__(
         self,
-        api_url: str,
+        api_url: Optional[str] = None,
         *,
         api_key: Optional[str] = None,
         get_token: Optional[Callable[[], Awaitable[TokenResponse]]] = None,
@@ -64,12 +67,17 @@ class ConnectivitizerClient:
         _opened: Optional[Callable[[str], None]] = None,
         _log: Optional[Callable[[str], None]] = None,
         _now_seconds: Optional[Callable[[], int]] = None,
+        _grants: Optional[GrantVerifier] = None,
+        _random: Optional[Callable[[], float]] = None,
+        _sleep: Optional[Callable[[float], Awaitable[None]]] = None,
     ) -> None:
         # The underscore parameters are set by a device that opens sessions itself (ConnectivitizerAgent):
         # ``_signaling`` returns the device's own signaling connection once it is connected, and the client
         # then logs in nowhere and does not own that connection; ``_opened`` is called with the session id
         # when the opening of a session is over, whether it succeeded or not; ``_log`` receives one line per
-        # noteworthy event; ``_now_seconds`` is the device's reading of the control plane's clock.
+        # noteworthy event; ``_now_seconds`` is the device's reading of the control plane's clock; ``_grants`` the
+        # device's verifier of grants, which knows the keys its welcome named. For tests:
+        # ``_random`` is the random source of the retry waits (never of keys), ``_sleep`` how a wait is waited.
         if _signaling is None and (api_key is None) == (get_token is None):
             raise ConnectivitizerError(ErrorCodes.INVALID_REQUEST, "An application authenticates with api_key or with get_token.")
         self._keys = to_keys(shared_key)
@@ -81,12 +89,21 @@ class ConnectivitizerClient:
         self._stun_servers = list(stun_servers) if stun_servers is not None else None
         self._platform = platform or Platform()
         self._api = PlatformApi(api_url, self._platform)
-        self._grants = GrantVerifier(self._api, self._now_seconds)
+        self._grants = _grants or GrantVerifier(self._api, self._now_seconds)
         self._answers: Dict[str, asyncio.Future] = {}
         self._candidates: Dict[str, asyncio.Future] = {}
         self._sessions: Dict[str, TunnelSession] = {}
         self._signaling: Optional[SignalingClient] = None
         self._connecting: Optional[asyncio.Future] = None
+        self._welcomed: asyncio.Event = asyncio.Event()
+        """Set and cleared again whenever a signaling connection is welcomed: wakes renewals that wait to try again."""
+        self._reconnecting: Optional[asyncio.Future] = None
+        """Running while the connection is lost and sessions (or reports about them) still need it."""
+        self._login_refusal: Optional[str] = None
+        """The code of the last failed login, when it was the login itself that failed."""
+        self._reports = ReportQueue(lambda: self._signaling)
+        """``session.update`` messages, also those waiting for a connection or for the end of a ``RATE_LIMITED`` wait."""
+        self._stopping = asyncio.Event()
         self._attached = _signaling
         self._opened = _opened
         self._log_sink = _log
@@ -97,6 +114,8 @@ class ConnectivitizerClient:
         """How many connection requests wait for the platform's reply; their session ids are unknown until then."""
         self._clock_offset = 0
         self._closed = False
+        self._random = _random
+        self._sleep = _sleep
 
     async def __aenter__(self) -> "ConnectivitizerClient":
         return self
@@ -112,7 +131,13 @@ class ConnectivitizerClient:
 
     async def connect(self, device: str, services: List[str]) -> TunnelSession:
         """Opens a session to ``device`` (its name or id) for the named services. Raises
-        :class:`ConnectivitizerError`; there is no silent fallback to a weaker mode."""
+        :class:`ConnectivitizerError`; there is no silent fallback to a weaker mode.
+
+        ``RATE_LIMITED`` is never final: the error's ``retry_after`` says in how many seconds to ask again. Until then a
+        new request is refused the same way without being sent.
+
+        A session belongs to this client, not to its connection to the platform: when that connection is lost the
+        session keeps running, and the client reconnects and renews the session's lease over the new connection."""
         if self._closed:
             raise ConnectivitizerError(ErrorCodes.SESSION_CLOSED, "The client is closed.")
         shared_key = self._select_shared_key(device)
@@ -258,7 +283,9 @@ class ConnectivitizerClient:
         if self._closed:
             return
         self._closed = True
+        self._stopping.set()
         await asyncio.gather(*(session.close() for session in list(self._sessions.values())), return_exceptions=True)
+        self._reports.stop()
         # Give the end-of-session reports a moment to leave before the channel closes.
         await asyncio.sleep(0.05)
         if self._signaling is not None and self._attached is None:
@@ -276,6 +303,10 @@ class ConnectivitizerClient:
     async def _end_all(self, reason: str) -> None:
         """Ends every session this client opened."""
         await asyncio.gather(*(session.end(reason) for session in list(self._sessions.values())), return_exceptions=True)
+
+    def _connection_established(self) -> None:
+        """A device's connection was welcomed: what could not be reported before goes out now."""
+        self._reports.flush()
 
     def _log(self, message: str) -> None:
         if self._log_sink is not None:
@@ -321,18 +352,72 @@ class ConnectivitizerClient:
                 self._connecting = None
 
     async def _open_signaling(self) -> SignalingClient:
-        token = await self._token()
+        self._login_refusal = None
+        try:
+            token = await self._token()
+        except Exception as error:
+            self._login_refusal = code_of(error, "")
+            raise
         if token.server_time is not None:
             self._clock_offset = int(token.server_time) - int(time.time())
         caps = [Capabilities.MUX_YAMUX, Capabilities.PATH_RELAY_WS, Capabilities.E2E_SHARED_KEY]
         if not self._disable_direct and self._platform.supports_udp:
             caps.append(Capabilities.PATH_UDP_KCP)
-        signaling = await SignalingClient.connect(self._platform, self._api.signal_url, token.access_token, {"caps": caps, "platform": self._platform.description})
+        signaling = await SignalingClient.connect(self._platform, self._api.signal_url, token.access_token, {"caps": caps, "platform": self._platform.description, **library_hello()})
         if isinstance(signaling.welcome.get("serverTime"), (int, float)):
             self._clock_offset = int(signaling.welcome["serverTime"]) - int(time.time())
+        if self._closed:
+            await signaling.close()
+            raise ConnectivitizerError(ErrorCodes.SESSION_CLOSED, "The client is closed.")
+        self._grants.apply_welcome(signaling.welcome.get("grantKeys"))
         signaling.on_message = self._on_signal
         self._signaling = signaling
+        signaling.closed.add_done_callback(lambda closed, s=signaling: self._connection_lost(s, closed.result()))
+        self._welcomed.set()
+        self._welcomed.clear()
+        self._reports.flush()
         return signaling
+
+    def _connection_lost(self, signaling: SignalingClient, reason: str) -> None:
+        """The application's connection to the platform is over. Its sessions are not: they run on until their leases
+        run out, they are closed or revoked. While any of them (or a report about one) needs the platform, the client
+        reconnects as protocol section 8.1 says - first after a random 1 to 5 s, then with the back-off."""
+        if self._closed or self._signaling is not signaling:
+            return
+        if reason == ErrorCodes.CREDENTIAL_REVOKED:
+            # Revocation ends the sessions at once; whether the application may still log in, the next login says.
+            spawn(self._end_all(reason))
+        if self._reconnecting is not None or not self._needs_connection():
+            return
+        self._reconnecting = spawn(self._reconnect())
+
+    def _needs_connection(self) -> bool:
+        return not self._closed and (bool(self._sessions) or self._reports.pending > 0)
+
+    async def _reconnect(self) -> None:
+        stopping = asyncio.ensure_future(self._stopping.wait())
+        try:
+            backoff = Backoff(self._random)
+            wait = backoff.dropped()
+            while True:
+                if await self._pause(stopping, wait):
+                    return
+                if not self._needs_connection():
+                    return
+                try:
+                    await self._ensure_signaling()
+                    return
+                except Exception as error:
+                    if self._login_refusal in FINAL_LOGIN_CODES:
+                        # The login itself refused: retrying cannot help. Revocation ends the sessions; otherwise they
+                        # run on until their leases run out.
+                        if self._login_refusal != ErrorCodes.UNAUTHENTICATED:
+                            await self._end_all(self._login_refusal)  # type: ignore[arg-type]
+                        return
+                    wait = backoff.failed(retry_after_of(error))
+        finally:
+            stopping.cancel()
+            self._reconnecting = None
 
     def _on_signal(self, message: Envelope) -> None:
         """Takes a message from the signaling connection. A device passes on what concerns the sessions it opened."""
@@ -364,19 +449,31 @@ class ConnectivitizerClient:
         self._report({"sid": session.info.session_id, "state": "ended", "error": reason, "bytesSent": session.bytes_sent, "bytesReceived": session.bytes_received})
 
     async def _renew_leases(self, session: TunnelSession) -> None:
-        """Keeps a running session authorised by fetching a new grant well before the lease ends."""
+        """Keeps a running session authorised by fetching a new grant well before the lease ends. While the control
+        plane cannot be reached it tries again with the back-off of protocol section 8.1 (each attempt may log in
+        anew), not every second."""
+        backoff = Backoff(self._random)
+        retry_in: Optional[float] = None
         while not session.is_ended and not self._closed:
             remaining = session.lease_expires - self._now_seconds()
-            if await settled_within(session.completion, max(remaining / 2, 1)) or self._closed:
+            wait = retry_in if retry_in is not None else max(remaining / 2, 1)
+            # A renewal that failed tries again as soon as a new connection is welcomed (an application's own
+            # connection; a device's calling half waits for the device's connection anyway).
+            wake_up = self._welcomed if retry_in is not None and self._attached is None else None
+            if await self._pause(session.completion, wait, wake_up) or self._closed:
                 return
             try:
                 signaling = await self._ensure_signaling()
                 reply = await signaling.request("lease.request", {"sid": session.info.session_id}, ANSWER_TIMEOUT)
                 token = (reply.get("d") or {}).get("grant")
+                renewed = None
                 if reply.get("t") == "lease.grant" and isinstance(token, str):
                     renewed = self._grants.validate_known(token, False)[0] or (await self._grants.validate(token, False))[0]
-                    if renewed is not None:
-                        await session.renew_lease(token, renewed)
+                if renewed is None:
+                    raise ConnectivitizerError(ErrorCodes.GRANT_INVALID, "The renewed grant could not be verified.")
+                await session.renew_lease(token, renewed)
+                backoff.reset()
+                retry_in = None
             except Exception as error:
                 code = code_of(error, "")
                 gone = (ErrorCodes.CREDENTIAL_REVOKED, ErrorCodes.DEVICE_REVOKED, ErrorCodes.FORBIDDEN, ErrorCodes.SERVICE_DISABLED, ErrorCodes.SERVICE_NOT_EXPOSED, ErrorCodes.SESSION_CLOSED, ErrorCodes.NOT_FOUND)
@@ -384,11 +481,28 @@ class ConnectivitizerClient:
                     # Authorisation is gone: end the session now instead of letting it run to the end of its lease.
                     await session.end(ErrorCodes.SESSION_REVOKED if code in (ErrorCodes.NOT_FOUND, ErrorCodes.SESSION_CLOSED) else code)
                     return
-                # Control plane unreachable: keep trying until the lease runs out by itself.
+                # Control plane unreachable, the connection lost, or RATE_LIMITED: keep trying - never before the delay
+                # the control plane named - until the lease runs out by itself.
+                retry_in = backoff.failed(retry_after_of(error))
+
+    async def _pause(self, ended: asyncio.Future, seconds: float, wake_up: Optional[asyncio.Event] = None) -> bool:
+        """Waits ``seconds``, or until ``ended`` settles first: then True. ``wake_up`` ends the wait early too."""
+        sleeping = asyncio.ensure_future(self._sleep(seconds) if self._sleep is not None else asyncio.sleep(seconds))
+        waits = {sleeping, ended}
+        woken = asyncio.ensure_future(wake_up.wait()) if wake_up is not None else None
+        if woken is not None:
+            waits.add(woken)
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeping.cancel()
+            if woken is not None:
+                woken.cancel()
+        return ended.done()
 
     def _report(self, update: Dict[str, Any]) -> None:
-        try:
-            if self._signaling is not None and self._signaling.is_open:
-                self._signaling.send("session.update", {k: v for k, v in update.items() if v is not None})
-        except Exception:
-            pass  # reporting is best effort; the session itself is unaffected
+        """Reports to the control plane; what cannot be sent now waits for the next connection (see :class:`ReportQueue`)."""
+        self._reports.add(update)
+        if self._reports.pending > 0 and self._attached is None and self._signaling is not None and not self._signaling.is_open:
+            # Lost while nothing else needed the connection: a report about a session is reason enough to come back.
+            self._connection_lost(self._signaling, ErrorCodes.SIGNALING_UNAVAILABLE)

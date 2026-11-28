@@ -1,6 +1,9 @@
 {
-  "platforms": ["android"],
+  "platforms": ["android", "apple"],
   "android": {
     "modules": ["com.huelake.connectivitizer.reactnative.ConnectivitizerNativeModule"]
+  },
+  "apple": {
+    "modules": ["ConnectivitizerNativeModule"]
   }
 }

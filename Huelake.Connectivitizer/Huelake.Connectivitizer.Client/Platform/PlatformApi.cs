@@ -11,6 +11,15 @@ namespace Huelake.Connectivitizer.Client.Platform;
 public sealed class PlatformException(string errorCode, string message, Exception? innerException = null) : Exception(message, innerException)
 {
     public string ErrorCode { get; } = errorCode;
+
+    /// <summary>
+    /// How long the control plane asked to wait before the next attempt, when it said so (<c>Retry-After</c> of a
+    /// <c>503</c>, or <c>retryAfter</c> in an <c>error</c> reply to <c>hello</c>).
+    /// </summary>
+    public TimeSpan? RetryAfter { get; init; }
+
+    /// <summary>For <c>PROTOCOL_UNSUPPORTED</c>: the protocol revision the platform needs (<c>minProtocol</c>); update the library.</summary>
+    public int? MinProtocol { get; init; }
 }
 
 /// <summary>The machine-facing REST calls of the control plane: enrollment and token exchange.</summary>
@@ -19,7 +28,7 @@ public sealed class PlatformApi
     private readonly HttpClient _http;
     private readonly Uri _baseUrl;
 
-    /// <param name="apiUrl">Base URL of the API, e.g. <c>https://api.connectivitizer.com/api/connectivitizer</c>.</param>
+    /// <param name="apiUrl">Base URL of the API.</param>
     public PlatformApi(Uri apiUrl, HttpClient? http = null)
     {
         _baseUrl = new Uri(apiUrl.AbsoluteUri.TrimEnd('/') + "/");
@@ -183,16 +192,43 @@ public sealed class PlatformApi
             ?? throw new PlatformException(ErrorCodes.InvalidRequest, "The API returned an empty response.");
     }
 
+    /// <summary>A <c>Retry-After</c> header as a delay: seconds, or a date from now.</summary>
+    internal static TimeSpan? RetryAfterOf(System.Net.Http.Headers.RetryConditionHeaderValue? header) => header switch
+    {
+        { Delta: { } delta } when delta > TimeSpan.Zero => delta,
+        { Date: { } date } when date - DateTimeOffset.UtcNow is var left && left > TimeSpan.Zero => left,
+        _ => null,
+    };
+
+    /// <summary>How often a request the API refused with 429 <c>RATE_LIMITED</c> is sent again after its <c>Retry-After</c>.</summary>
+    private const int RateLimitedRetries = 3;
+
+    /// <summary>The longest <c>Retry-After</c> waited for here; a longer one is the caller's to handle.</summary>
+    private static readonly TimeSpan MaxRateLimitWait = TimeSpan.FromSeconds(60);
+
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         HttpResponseMessage response;
-        try
+        for (int attempt = 0; ; attempt++)
         {
-            response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new PlatformException(ErrorCodes.SignalingUnavailable, $"The Connectivitizer API at {_baseUrl} could not be reached.", ex);
+            try
+            {
+                response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new PlatformException(ErrorCodes.SignalingUnavailable, $"The Connectivitizer API at {_baseUrl} could not be reached.", ex);
+            }
+
+            // Too many requests of this kind for now (protocol section 9): wait as told and send it again, rather than fail.
+            if (response.StatusCode != System.Net.HttpStatusCode.TooManyRequests || attempt >= RateLimitedRetries
+                || RetryAfterOf(response.Headers.RetryAfter) is not { } wait || wait > MaxRateLimitWait)
+            {
+                break;
+            }
+            response.Dispose();
+            await Task.Delay(wait + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 250 + (int)(wait.TotalMilliseconds / 4))), cancellationToken).ConfigureAwait(false);
+            request = await CopyAsync(request, cancellationToken).ConfigureAwait(false);
         }
 
         if (response.IsSuccessStatusCode)
@@ -210,8 +246,36 @@ public sealed class PlatformApi
             catch (Exception ex) when (ex is JsonException or NotSupportedException)
             {
             }
-            string code = error?.Error ?? ((int)response.StatusCode == 401 ? ErrorCodes.Unauthenticated : ErrorCodes.InvalidRequest);
-            throw new PlatformException(code, error?.Message ?? $"The API refused the request ({(int)response.StatusCode} {code}).");
+            string code = error?.Error ?? ((int)response.StatusCode switch
+            {
+                401 => ErrorCodes.Unauthenticated,
+                503 => ErrorCodes.SignalingUnavailable,
+                _ => ErrorCodes.InvalidRequest,
+            });
+            throw new PlatformException(code, error?.Message ?? $"The API refused the request ({(int)response.StatusCode} {code}).")
+            {
+                RetryAfter = RetryAfterOf(response.Headers.RetryAfter),
+            };
         }
+    }
+
+    /// <summary>The same request once more: a request message is sent only once.</summary>
+    private static async Task<HttpRequestMessage> CopyAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var copy = new HttpRequestMessage(request.Method, request.RequestUri) { Version = request.Version };
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            copy.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+        if (request.Content is { } content)
+        {
+            var body = new ByteArrayContent(await content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
+            foreach (KeyValuePair<string, IEnumerable<string>> header in content.Headers)
+            {
+                body.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+            copy.Content = body;
+        }
+        return copy;
     }
 }

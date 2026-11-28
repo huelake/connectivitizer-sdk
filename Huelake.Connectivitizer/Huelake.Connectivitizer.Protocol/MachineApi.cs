@@ -243,6 +243,12 @@ public sealed record ReachableDevice
 
     /// <summary>The services of the device this application may use.</summary>
     [JsonPropertyName("services")] public string[] Services { get; init; } = [];
+
+    /// <summary>
+    /// The device's library, as it last said, is too old for the platform: the device is refused
+    /// (<c>PROTOCOL_UNSUPPORTED</c>) until its software is updated.
+    /// </summary>
+    [JsonPropertyName("libraryUnsupported")] public bool LibraryUnsupported { get; init; }
 }
 
 /// <summary>
@@ -296,6 +302,9 @@ public sealed record MachineToken
     [JsonPropertyName("name")] public string? Name { get; init; }
 
     [JsonPropertyName("scopes")] public string[] Scopes { get; init; } = [];
+
+    /// <summary>For an application whose user signs in: that user, whose membership of the workspace authorises it.</summary>
+    [JsonPropertyName("usr")] public string? UserId { get; init; }
 
     [JsonPropertyName("iat")] public required long IssuedAt { get; init; }
 

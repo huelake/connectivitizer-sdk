@@ -8,7 +8,6 @@ It is the same protocol the .NET library, `cz` and the ESP32 library speak, so t
 import { createClient } from '@huelake/connectivitizer';
 
 const client = createClient({
-  apiUrl: 'https://…/api/connectivitizer',
   auth: { apiKey: 'czk_…' },
   sharedKey: 'czs_…',                       // the same key the device has
 });
@@ -36,7 +35,7 @@ ESM only, Node.js 20 or newer. Its only dependencies are `@noble/curves`, `@nobl
 
 | | |
 |---|---|
-| `createClient(options)` | `apiUrl`; `auth`; `sharedKey`; `disableDirect: true` to always use the relay |
+| `createClient(options)` | `auth`; `sharedKey`; `disableDirect: true` to always use the relay |
 | `auth: { apiKey }` | An application key of the workspace (`czk_…`): created in the web app, or handed to the app by `linkApp` (below). |
 | `auth: { signIn: { workspaceId, client, getAccessToken } }` | For an app that runs the identity provider's sign-in itself and has the user's access token. That needs a client registered at the identity provider for the app; apps without one use `linkApp`. |
 | `auth: { getToken }` | Anything else that can produce a token of the control plane. |
@@ -48,7 +47,9 @@ ESM only, Node.js 20 or newer. Its only dependencies are `@noble/curves`, `@nobl
 | `session.openStream(service)` | The raw byte stream, for any other protocol. |
 | `session.end()`, `client.close()` | End the session, or everything. |
 
-Errors are `ConnectivitizerError` with a stable `code` (`E2E_SHARED_KEY_MISMATCH`, `DEVICE_OFFLINE`, `FORBIDDEN`, …; see [Error codes](https://connectivitizer.com/guides/errors.md)).
+Errors are `ConnectivitizerError` with a stable `code` (`E2E_SHARED_KEY_MISMATCH`, `DEVICE_OFFLINE`, `FORBIDDEN`, …; see [Error codes](https://connectivitizer.com/guides/errors.md)). `RATE_LIMITED` is never final: `error.retryAfter` says in how many seconds to ask again.
+
+A session does not depend on the connection to the platform: when that connection is lost, open sessions keep running, the client reconnects by itself and renews their leases over the new connection. Only a revocation or the end of a lease ends them.
 
 ## Linking an app instead of giving it a key
 
@@ -58,12 +59,11 @@ An app for end users should not have a key typed into it, and should not ask for
 import { linkApp } from '@huelake/connectivitizer';              // or '@huelake/connectivitizer/react-native'
 
 const linked = await linkApp({
-  apiUrl,
   client: 'Lamp app',                                            // the name the app appears under
   onPrompt: ({ url, code }) => openInBrowser(url),               // the website must show `code`
 });
 // linked.apiKey is returned this once: keep it in the keystore, and use it from then on
-const client = createClient({ apiUrl, auth: { apiKey: linked.apiKey }, sharedKey });
+const client = createClient({ auth: { apiKey: linked.apiKey }, sharedKey });
 ```
 
 The app opens the address it is given (or shows it together with the code, for use on another device), the person signs in there and approves, and `linkApp` resolves. It rejects with `LINK_DENIED` when the person refused and with `LINK_EXPIRED` after ten minutes without a decision; `signal` cancels the wait. Nothing has to be registered for the app anywhere, and no redirect back into the app is involved.
@@ -76,7 +76,6 @@ The linked app is listed under *Credentials* in the web app, where it is revoked
 import { createAgent } from '@huelake/connectivitizer';
 
 const agent = createAgent({
-  apiUrl: 'https://…/api/connectivitizer',
   deviceKey: 'czd_…',                        // from the workspace
   name: 'home-pc',                           // how apps address this device
   sharedKey: 'czs_…',
@@ -98,7 +97,6 @@ A device opens sessions to other devices with `agent.connect`, over the connecti
 import { createAgent } from '@huelake/connectivitizer';
 
 const agent = createAgent({
-  apiUrl: 'https://…/api/connectivitizer',
   deviceKey: 'czd_…',                        // a device key that may open sessions
   name: 'door-bell',
   sharedKey: 'czs_…',                        // the key the other device has as well
@@ -121,7 +119,24 @@ The device stays reachable while it calls, and `agent.stop()` ends the sessions 
 
 ## React Native
 
-Apps use [`@huelake/connectivitizer-react-native`](https://www.npmjs.com/package/@huelake/connectivitizer-react-native), which brings the native parts (UDP, the phone's own addresses) and a secure random source, so the app passes only `apiUrl`, `auth` and `sharedKey`. [The React Native guide](https://connectivitizer.com/guides/react-native.md) has a complete example. Browsers are not supported: a browser's WebSocket cannot send the headers the platform authenticates by.
+Apps use [`@huelake/connectivitizer-react-native`](https://www.npmjs.com/package/@huelake/connectivitizer-react-native), which brings the native parts (UDP, the phone's own addresses) and a secure random source, so the app passes only `auth` and `sharedKey`. [The React Native guide](https://connectivitizer.com/guides/react-native.md) has a complete example.
+
+## Plugins in other apps (relay only): the browser entry point
+
+`@huelake/connectivitizer/browser` is for places where nothing else can run: a plugin inside another company's app that hosts it in a WebView, a page on a kiosk. **It is a backup, not a way of its own.** A browser has no UDP or TCP, so every session goes through the relay, never peer to peer, and every byte counts as relayed traffic of the plan. Where Node.js, React Native, `cz connect` or another SDK can run, use that instead: they connect directly whenever the networks allow it.
+
+```ts
+import { createClient, serverSentEvents } from '@huelake/connectivitizer/browser';
+
+const client = createClient({ auth: { apiKey }, sharedKey });   // a shared key: a browser cannot use certificates
+const session = await client.connect('home-pc', ['api']);        // always e2e-relay, end-to-end encrypted
+const events = await session.fetch('api', '/events');
+for await (const event of serverSentEvents(events)) {
+  console.log(event.data);
+}
+```
+
+It needs only `fetch`, `WebSocket` and `crypto.getRandomValues`, and a bundler for the ESM package. The credentials travel as WebSocket subprotocols (protocol section 3.5), since a browser's WebSocket sends no headers. The device's service needs no CORS: the page's requests to it run inside the session. [The browser guide](https://connectivitizer.com/guides/browser.md) has the details: keys in a page, Content-Security-Policy, suspended WebViews.
 
 `@huelake/connectivitizer/react-native` is the entry point underneath: everything without Node.js, plus `reactNativePlatform()`, the adapter for a runtime that brings its own UDP and random source (see below).
 
@@ -152,7 +167,7 @@ const trust = state.openTrustStore();
 const { response } = acceptInvitation(invitation, identity, 'my-app', trust);
 // ... hand `response` to the device (cz pair complete <response>)
 
-const client = createClient({ apiUrl, auth: { apiKey }, identity, trust });
+const client = createClient({ auth: { apiKey }, identity, trust });
 const session = await client.connect('home-pc', ['api']);
 session.info.trust;        // 'local-pinned'
 ```
@@ -163,7 +178,7 @@ session.info.trust;        // 'local-pinned'
 | `TrustStore` | The pinned identities. `pin(fingerprint, peer)` adds one by hand. |
 | `createInvitation`, `acceptInvitation`, `completePairing` | Pairing in three steps with two strings; the same strings `cz pair` produces and accepts. |
 | `StateDirectory` | Identity, trust store, shared keys and pending pairings as files, in the layout of `cz`. A Node.js program and `cz` can share one directory. |
-| `enrollDevice(state, apiUrl, token, name)` | Enrolls a device with a one-time token: it makes its own login key and logs in by signing a challenge, without a device key. |
+| `enrollDevice(state, token, name)` | Enrolls a device with a one-time token: it makes its own login key and logs in by signing a challenge, without a device key. |
 | `agentOptionsFrom(state)` | Everything a state directory says about a device, for `createAgent({ ...agentOptionsFrom(state), services })`. |
 | `allowPlatformIntroducedPeers: true` | Accept the identity the platform has on record when nothing is pinned. Weaker, and reported as trust `platform-introduced`. |
 
@@ -190,7 +205,7 @@ npx -y @huelake/connectivitizer mcp                      # the same as tools (Mo
 - **Not offered:** revoking keys and revoking or deleting devices. That stays in the web app.
 - **In code:** `Workspace` is the class behind the commands (`devices()`, `keys()`, `createKey()`, `updateKey()`, `updateDevice()`, `sessions()`), and `writeSecret` / `copySecret` write the files.
 
-An AI client registers the server as `npx -y @huelake/connectivitizer mcp`, with `CONNECTIVITIZER_API_URL` in its environment for an installation other than connectivitizer.com. `CONNECTIVITIZER_NO_BROWSER=1` keeps the browser closed; the address and the code are in the answer of `sign_in`.
+An AI client registers the server as `npx -y @huelake/connectivitizer mcp`. `CONNECTIVITIZER_NO_BROWSER=1` keeps the browser closed; the address and the code are in the answer of `sign_in`.
 
 ## Shared keys
 
@@ -203,6 +218,7 @@ An AI client registers the server as `npx -y @huelake/connectivitizer mcp`, with
 | `src/core` | Everything that does not depend on a runtime: signaling, grants, the shared-key channel (Noise `NNpsk0`), multiplexing, relay path, STUN and hole punching, KCP, HTTP and WebSocket over a session stream. |
 | `src/node` | The Node.js adapter (`node:net`, `node:tls`, `node:dgram`), the certificate layer, the state directory and pairing, and the workspace tools with their MCP server. |
 | `src/react-native.ts` | The React Native adapter (built-in `WebSocket` and `fetch`; UDP and random bytes passed in). Apps use `@huelake/connectivitizer-react-native`, which passes them. |
+| `src/browser.ts` | The browser adapter (`fetch`, `WebSocket` with credentials as subprotocols, `crypto.getRandomValues`; no UDP, so relay only). |
 | `interop/` | Programs for the interoperability tests with the other implementations. |
 
 ## Checks
@@ -219,5 +235,6 @@ The MCP server is tested against the control plane by a test that plays the clie
 ## Limits
 
 - Certificates and pairing work on Node.js only. A React Native app reaches an endpoint that has only certificates once that endpoint holds the shared key as well (`cz key add`).
+- A browser (`@huelake/connectivitizer/browser`) uses the relay only and a shared key only.
 - Direct sessions use UDP. Direct connections over TCP are in `cz` and the .NET library only.
 - A device run by this SDK cannot be reached in compatibility mode (through the gateway).

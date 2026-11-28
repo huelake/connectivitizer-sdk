@@ -224,6 +224,7 @@ export function reactNativePlatform(options: ReactNativePlatformOptions): Platfo
   const udp = options.udp;
   return {
     description: 'react-native',
+    sdk: 'react-native',
     randomBytes: (length) => {
       const bytes = options.randomBytes(length);
       if (!(bytes instanceof Uint8Array) || bytes.length !== length) {
@@ -246,9 +247,15 @@ export function reactNativePlatform(options: ReactNativePlatformOptions): Platfo
   };
 }
 
-async function fetchWithRuntime(url: string, init: unknown): Promise<{ status: number; text(): Promise<string> }> {
-  const response = await (globalThis as unknown as { fetch: (url: string, init: unknown) => Promise<{ status: number; text(): Promise<string> }> }).fetch(url, init);
-  return { status: response.status, text: () => response.text() };
+interface RuntimeResponse {
+  status: number;
+  text(): Promise<string>;
+  headers?: { get(name: string): string | null };
+}
+
+async function fetchWithRuntime(url: string, init: unknown): Promise<{ status: number; text(): Promise<string>; header(name: string): string | null }> {
+  const response = await (globalThis as unknown as { fetch: (url: string, init: unknown) => Promise<RuntimeResponse> }).fetch(url, init);
+  return { status: response.status, text: () => response.text(), header: (name) => response.headers?.get(name) ?? null };
 }
 
 /**
@@ -258,7 +265,7 @@ async function fetchWithRuntime(url: string, init: unknown): Promise<{ status: n
  * (`expo-secure-store`) and pass it as `auth: { apiKey }`.
  *
  * ```ts
- * const linked = await linkApp({ apiUrl, client: 'Lamp app', onPrompt: ({ url }) => WebBrowser.openBrowserAsync(url) });
+ * const linked = await linkApp({ client: 'Lamp app', onPrompt: ({ url }) => WebBrowser.openBrowserAsync(url) });
  * await SecureStore.setItemAsync('cz_api_key', linked.apiKey);
  * ```
  */
@@ -272,7 +279,7 @@ export function linkApp(options: LinkOptions): Promise<LinkedApp> {
  * ```ts
  * import * as Crypto from 'expo-crypto';
  * import dgram from 'react-native-udp';
- * const client = createClient({ apiUrl, auth: { getToken }, sharedKey, reactNative: { randomBytes: Crypto.getRandomBytes, udp: dgram } });
+ * const client = createClient({ auth: { getToken }, sharedKey, reactNative: { randomBytes: Crypto.getRandomBytes, udp: dgram } });
  * ```
  */
 export function createClient(options: Omit<ClientOptions, 'platform'> & { reactNative: ReactNativePlatformOptions }): ConnectivitizerClient {

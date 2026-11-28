@@ -83,7 +83,10 @@ class SessionParameters:
     local_candidates_hash: Optional[str] = None
     remote_candidates_hash: Optional[str] = None
     relay: Any = None
-    validate_renewed_grant: Optional[Callable[[str], Tuple[Optional[Grant], Optional[str]]]] = None
+    validate_renewed_grant: Optional[Callable[[str], Awaitable[Tuple[Optional[Grant], Optional[str]]]]] = None
+    """Device side: verifies a renewed grant. A grant signed with a key id the device does not know yet makes it
+    fetch the control plane's keys (protocol section 11.6), so this may wait on the network; the session does not
+    wait for it."""
     resolve_service: Optional[Callable[[str, PeerInfo], Union[Tuple[str, int], str]]] = None
     """Device side: (host, port) of a service, or the error code that refuses it."""
 
@@ -352,13 +355,13 @@ class TunnelSession:
                     return
                 lease = message.get("lease")
                 if isinstance(lease, dict) and self._parameters.role == Roles.DEVICE and isinstance(lease.get("grant"), str):
-                    self._handle_lease_renewal(lease["grant"])
+                    spawn(self._handle_lease_renewal(lease["grant"]))
         except Exception:
             pass  # the mux reports why the session ended
 
-    def _handle_lease_renewal(self, token: str) -> None:
+    async def _handle_lease_renewal(self, token: str) -> None:
         validate = self._parameters.validate_renewed_grant
-        renewed = validate(token)[0] if validate is not None else None
+        renewed = (await validate(token))[0] if validate is not None else None
         original = self._parameters.grant
         # A renewal may only prolong this very session for the same two endpoints; it cannot widen anything.
         if (

@@ -7,7 +7,7 @@ The protocol is the TypeScript SDK's ([`@huelake/connectivitizer`](https://www.n
 ```ts
 import { createClient, linkApp } from '@huelake/connectivitizer-react-native';
 
-const client = createClient({ apiUrl, auth: { apiKey }, sharedKey });
+const client = createClient({ auth: { apiKey }, sharedKey });
 const session = await client.connect('living-room-lamp', ['api']);
 const state = await (await session.fetch('api', '/state')).json();
 session.info.mode;   // 'direct' or 'e2e-relay'
@@ -24,22 +24,23 @@ npx expo install expo-crypto
 
 The guide with a complete example: [https://connectivitizer.com/guides/react-native.md](https://connectivitizer.com/guides/react-native.md).
 
-On Android the app needs a development build (`npx expo run:android`); Expo Go cannot contain the native module.
+The app needs a development build (`npx expo run:android`, `npx expo run:ios`); Expo Go cannot contain the native module. On iOS, add `NSLocalNetworkUsageDescription` to the app's `ios.infoPlist`: without it iOS blocks UDP to devices in the same Wi-Fi (sessions over the internet work without it).
 
 ## What the native module does
 
-| | Android |
-|---|---|
-| UDP | A dual-stack `DatagramChannel` bound to a port the system picks, which reports the real port. One receiving thread per socket; datagrams go to JavaScript as events. |
-| Own addresses | From `ConnectivityManager`: the IPv4 address in Wi-Fi or Ethernet, and global IPv6 addresses on Wi-Fi and mobile data. VPNs are skipped. |
+| | Android | iOS |
+|---|---|---|
+| UDP | A dual-stack `DatagramChannel` bound to a port the system picks, which reports the real port. One receiving thread per socket; datagrams go to JavaScript as events. | A dual-stack BSD socket (`AF_INET6`, `IPV6_V6ONLY` off; IPv4 peers as `::ffff:a.b.c.d`) on a port the system picks. A dispatch source per socket receives; datagrams go to JavaScript as events (base64). |
+| Own addresses | From `ConnectivityManager`: the IPv4 address in Wi-Fi or Ethernet, and global IPv6 addresses on Wi-Fi and mobile data. VPNs are skipped. | From `getifaddrs`: IPv4 of `en*` (Wi-Fi, Ethernet), global IPv6 of `en*` and `pdp_ip*` (mobile data). VPNs (`utun`, `ipsec`, `ppp`) and the hotspot are skipped. |
+
+On both, the address the phone sends from to the IPv6 internet comes first.
 
 The JavaScript side puts IPv6 addresses into canonical form and hands everything to the SDK's core, which does STUN, hole punching, KCP and the encryption.
 
 | Where | Peer to peer |
 |---|---|
-| Android, development build | yes |
+| Android or iOS, development build | yes |
 | Expo Go | no: every session goes through the relay (a warning is logged once) |
-| iOS | no: the native module is for Android, so every session goes through the relay |
 
 Relayed sessions are end-to-end encrypted like direct ones. `peerToPeerAvailable()` tells which case applies, for an app that wants to say so.
 

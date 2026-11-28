@@ -19,10 +19,13 @@ from urllib.parse import urlsplit
 from .direct.addresses import UdpAddress, format_address, is_ipv6, normalize_host
 from .errors import ConnectivitizerError, ErrorCodes
 from .http import http_request
+from .reconnect import parse_retry_after
 from .streams import ByteStream
 from .websocket import StreamWebSocket, WebSocketRefusedError
 
 READ_SIZE = 64 * 1024
+CONNECT_TIMEOUT = 15.0
+"""How long connecting to the platform (TCP and TLS) may take before the attempt counts as failed."""
 SEND_REFUSALS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT)
 """The errors with which the system refuses to send a datagram to an address it has no way to reach."""
 
@@ -170,7 +173,9 @@ class Platform:
         if secure:
             context = self._ssl or ssl.create_default_context()
         try:
-            reader, writer = await asyncio.open_connection(host, port, ssl=context, server_hostname=host if secure else None)
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=context, server_hostname=host if secure else None), CONNECT_TIMEOUT)
+        except asyncio.TimeoutError as error:
+            raise ConnectivitizerError(ErrorCodes.SIGNALING_UNAVAILABLE, f"{host}:{port} did not answer within {CONNECT_TIMEOUT:g} s.") from error
         except (OSError, ssl.SSLError) as error:
             raise ConnectivitizerError(ErrorCodes.SIGNALING_UNAVAILABLE, f"{host}:{port} could not be reached ({error}).") from error
         sock = writer.get_extra_info("socket")
@@ -182,8 +187,9 @@ class Platform:
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         return SocketStream(reader, writer), parts.netloc, target
 
-    async def fetch(self, url: str, method: str, headers: Dict[str, str], body: Optional[str]) -> Tuple[int, str]:
-        """An HTTP request to the Connectivitizer API: (status, body text)."""
+    async def fetch(self, url: str, method: str, headers: Dict[str, str], body: Optional[str]) -> Tuple[int, str, Dict[str, str]]:
+        """An HTTP request to the Connectivitizer API: (status, body text, headers with lower-case names). An
+        override may return (status, body text) alone."""
         stream, host, target = await self._open(url)
         opened = False
 
@@ -194,7 +200,7 @@ class Platform:
 
         try:
             response = await http_request(open_stream, host, target, method=method, headers=headers, body=body)
-            return response.status, await response.text()
+            return response.status, await response.text(), dict(response.headers)
         finally:
             if not opened:
                 await stream.close()
@@ -208,7 +214,8 @@ class Platform:
             # The platform names its reason in a header (the relay) or leaves it to the status (signaling).
             named = error.headers.get("cz-error")
             code = named or (ErrorCodes.UNAUTHENTICATED if error.status == 401 else ErrorCodes.FORBIDDEN if error.status == 403 else ErrorCodes.RELAY_REJECTED)
-            raise ConnectivitizerError(code, f"The server refused the connection (HTTP {error.status}{', ' + named if named else ''}).") from None
+            retry_after = parse_retry_after(error.headers.get("retry-after")) if error.status == 503 else None
+            raise ConnectivitizerError(code, f"The server refused the connection (HTTP {error.status}{', ' + named if named else ''}).", retry_after) from None
         except BaseException:
             await stream.close()
             raise

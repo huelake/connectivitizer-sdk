@@ -47,6 +47,53 @@ class ReadableKeys(unittest.TestCase):
             self.assertEqual(len(parse_shared_key(text).bytes), 32)
 
 
+class DefaultApiUrl(unittest.IsolatedAsyncioTestCase):
+    """Without an API URL the default one is used; one that is given wins, in front as before or by name."""
+
+    DEFAULT = "https://api.connectivitizer.com/api/connectivitizer/"
+    OTHER = "http://localhost:9021/api/connectivitizer"
+
+    async def test_client_and_agent(self) -> None:
+        from connectivitizer import Agent, Client
+        from connectivitizer.api import DEFAULT_API_URL
+
+        self.assertEqual(DEFAULT_API_URL + "/", self.DEFAULT)
+        device = dict(device_key="czd_x", name="nas", shared_key=generate_shared_key(), services={"api": "127.0.0.1:8080"})
+        self.assertEqual(Client(api_key="czk_x", shared_key=generate_shared_key())._api.base_url, self.DEFAULT)
+        self.assertEqual(Agent(**device)._api.base_url, self.DEFAULT)
+        self.assertEqual(Client(self.OTHER, api_key="czk_x", shared_key=generate_shared_key())._api.base_url, self.OTHER + "/")
+        self.assertEqual(Agent(self.OTHER, **device)._api.base_url, self.OTHER + "/")
+
+    async def test_link_app(self) -> None:
+        from unittest import mock
+
+        from connectivitizer import link as link_module
+
+        class Stop(Exception):
+            pass
+
+        seen: List[Tuple[Optional[str], str, Optional[str]]] = []
+
+        class Api:
+            def __init__(self, api_url: Optional[str], platform: object) -> None:
+                self.api_url = api_url
+
+            async def start_link(self, client: str, platform_name: Optional[str]) -> dict:
+                seen.append((self.api_url, client, platform_name))
+                raise Stop()
+
+        with mock.patch.object(link_module, "PlatformApi", Api):
+            for call in (
+                lambda: link_module.link_app("App", print, platform_name="test"),
+                lambda: link_module.link_app("App", print, "test"),
+                lambda: link_module.link_app(self.OTHER, "App", print, "test"),
+                lambda: link_module.link_app("App", print, platform_name="test", api_url=self.OTHER),
+            ):
+                with self.assertRaises(Stop):
+                    await call()
+        self.assertEqual(seen, [(None, "App", "test"), (None, "App", "test"), (self.OTHER, "App", "test"), (self.OTHER, "App", "test")])
+
+
 class SharedKeyChannel(unittest.IsolatedAsyncioTestCase):
     async def test_same_key_carries_data_both_ways(self) -> None:
         text = generate_shared_key()

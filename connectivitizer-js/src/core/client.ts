@@ -5,14 +5,15 @@ import { ConnectivitizerError, ErrorCodes, codeOf } from './errors.js';
 import { Capabilities, ConnectionModes, E2eMethods, Roles, type SessionGrant, e2eMethodOf } from './grants.js';
 import { type SharedKey, parseSharedKey } from './noise.js';
 import type { Platform } from './platform.js';
+import { Backoff, type ReconnectTiming, retryAfterOf } from './reconnect.js';
 import { RelayPath } from './relayPath.js';
 import { type ConnectionInfo, type SecureLayer, TunnelSession } from './session.js';
-import { type SignalConnectGrant, type SignalEnvelope, SignalingClient } from './signaling.js';
+import { ReportQueue, type SignalConnectGrant, type SignalEnvelope, SignalingClient, libraryHello } from './signaling.js';
 import { Deferred, delay, settledWithin, withTimeout } from './streams.js';
 
 export interface ClientOptions {
-  /** Base URL of the Connectivitizer API, e.g. `https://api.connectivitizer.com/api/connectivitizer`. */
-  apiUrl: string;
+  /** Base URL of the Connectivitizer API. */
+  apiUrl?: string;
 
   /**
    * How the application authenticates:
@@ -48,6 +49,9 @@ export interface ClientOptions {
   certificates?: CertificateSupport;
 
   platform: Platform;
+
+  /** @internal For tests: the random source and the waiting of the retry back-off. */
+  timing?: ReconnectTiming;
 }
 
 export interface SignInOptions {
@@ -83,12 +87,17 @@ export interface DeviceSignaling {
   current(): SignalingClient | null;
   /** The time by the control plane's clock, as the device keeps it. */
   nowSeconds(): number;
+  /** The device's verifier of grants, which knows the keys its `welcome` named. */
+  grants: GrantVerifier;
   /** Called when the opening of a session is over, whether it succeeded or not. */
   opened(sessionId: string): void;
   log(message: string): void;
 }
 
 const ANSWER_TIMEOUT_MS = 15_000;
+
+/** Login refusals after which an application stops reconnecting (protocol section 8.1). */
+const FINAL_LOGIN_CODES: readonly string[] = [ErrorCodes.Unauthenticated, ErrorCodes.CredentialRevoked, ErrorCodes.DeviceRevoked];
 /** How long a direct path is looked for before the relay is used instead. */
 const DIRECT_BUDGET_MS = 3_000;
 
@@ -106,7 +115,7 @@ function toKeys(value: ClientOptions['sharedKey']): SharedKey[] {
  * The calling side: an application that connects to services on devices.
  *
  * ```ts
- * const client = createClient({ apiUrl, auth: { apiKey }, sharedKey });
+ * const client = createClient({ auth: { apiKey }, sharedKey });
  * const session = await client.connect('living-room-lamp', ['api']);
  * const response = await session.fetch('api', '/state');
  * console.log(session.info.mode); // direct or e2e-relay - as verified by this endpoint
@@ -125,6 +134,15 @@ export class ConnectivitizerClient {
   private requesting = 0;
   private signaling: SignalingClient | null = null;
   private connecting: Promise<SignalingClient> | null = null;
+  /** Resolves when the next signaling connection is welcomed: wakes renewals that wait to try again. */
+  private welcomed = new Deferred<void>();
+  /** Running while the connection is lost and sessions (or reports about them) still need it. */
+  private reconnecting: Promise<void> | null = null;
+  /** The code of the last failed login, when it was the login itself that failed. */
+  private loginRefusal: string | null = null;
+  /** `session.update` messages, also those waiting for a connection or for the end of a `RATE_LIMITED` wait. */
+  private readonly reports = new ReportQueue(() => (this.device ? this.device.current() : this.signaling));
+  private readonly stopSignal = new Deferred<void>();
   private clockOffset = 0;
   private closed = false;
 
@@ -135,7 +153,8 @@ export class ConnectivitizerClient {
       throw new ConnectivitizerError(ErrorCodes.InvalidRequest, 'An application needs a shared key (or, in Node.js, a certificate identity): without either there is nothing to encrypt end to end with.');
     }
     this.api = new PlatformApi(options.apiUrl, options.platform);
-    this.grants = new GrantVerifier(this.api, () => this.nowSeconds());
+    // A device's calling half verifies with the device's keys: those the device's welcome named.
+    this.grants = device?.grants ?? new GrantVerifier(this.api, () => this.nowSeconds());
   }
 
   /** The current time by the control plane's clock, which is what grants are judged against. */
@@ -149,6 +168,12 @@ export class ConnectivitizerClient {
   /**
    * Opens a session to `device` (its name or id) for the named services. Rejects with a
    * {@link ConnectivitizerError}; there is no silent fallback to a weaker mode.
+   *
+   * `RATE_LIMITED` is never final: the error's `retryAfter` says in how many seconds to ask again. Until then a new
+   * request is refused the same way without being sent.
+   *
+   * A session belongs to this client, not to its connection to the platform: when that connection is lost the
+   * session keeps running, and the client reconnects and renews the session's lease over the new connection.
    */
   async connect(device: string, services: string[]): Promise<TunnelSession> {
     if (this.closed) {
@@ -327,7 +352,9 @@ export class ConnectivitizerClient {
       return;
     }
     this.closed = true;
+    this.stopSignal.resolve();
     await Promise.all([...this.sessions.values()].map((session) => session.close()));
+    this.reports.stop();
     if (this.device) {
       // The connection is the device's.
       return;
@@ -350,6 +377,11 @@ export class ConnectivitizerClient {
   /** @internal Ends every session this client opened. */
   async endAll(reason: string): Promise<void> {
     await Promise.all([...this.sessions.values()].map((session) => session.end(reason)));
+  }
+
+  /** @internal A device's connection was welcomed: what could not be reported before goes out now. */
+  connectionEstablished(): void {
+    this.reports.flush();
   }
 
   /** The shared key for a device: the one named like it, else the only one, else the one named "default". */
@@ -400,16 +432,22 @@ export class ConnectivitizerClient {
     const { auth, certificates, platform } = this.options;
     let token: TokenResponse;
     let announceCertificate = false;
-    if ('apiKey' in auth) {
-      // A certificate is registered together with the token exchange, so only this way of signing in announces one.
-      token = certificates
-        ? await this.api.credentialToken(auth.apiKey, certificates.registration(auth.apiKey, Math.floor(Date.now() / 1000) + this.clockOffset))
-        : await this.api.credentialToken(auth.apiKey);
-      announceCertificate = !!certificates;
-    } else if ('signIn' in auth) {
-      token = await this.api.appToken(await auth.signIn.getAccessToken(), auth.signIn.workspaceId, auth.signIn.client);
-    } else {
-      token = await auth.getToken();
+    this.loginRefusal = null;
+    try {
+      if ('apiKey' in auth) {
+        // A certificate is registered together with the token exchange, so only this way of signing in announces one.
+        token = certificates
+          ? await this.api.credentialToken(auth.apiKey, certificates.registration(auth.apiKey, Math.floor(Date.now() / 1000) + this.clockOffset))
+          : await this.api.credentialToken(auth.apiKey);
+        announceCertificate = !!certificates;
+      } else if ('signIn' in auth) {
+        token = await this.api.appToken(await auth.signIn.getAccessToken(), auth.signIn.workspaceId, auth.signIn.client);
+      } else {
+        token = await auth.getToken();
+      }
+    } catch (error) {
+      this.loginRefusal = codeOf(error, '');
+      throw error;
     }
     if (typeof token.serverTime === 'number') {
       this.clockOffset = token.serverTime - Math.floor(Date.now() / 1000);
@@ -429,13 +467,84 @@ export class ConnectivitizerClient {
       caps,
       fp: announceCertificate ? certificates!.fingerprint : undefined,
       platform: platform.description,
+      ...libraryHello(platform),
     });
     if (typeof signaling.welcome.serverTime === 'number') {
       this.clockOffset = signaling.welcome.serverTime - Math.floor(Date.now() / 1000);
     }
+    if (this.closed) {
+      signaling.close();
+      throw new ConnectivitizerError(ErrorCodes.SessionClosed, 'The client is closed.');
+    }
+    this.grants.applyWelcome(signaling.welcome.grantKeys);
     signaling.onMessage = (message) => this.onSignal(message);
     this.signaling = signaling;
+    void signaling.closed.then((reason) => this.connectionLost(signaling, reason));
+    const welcomed = this.welcomed;
+    this.welcomed = new Deferred<void>();
+    welcomed.resolve();
+    this.reports.flush();
     return signaling;
+  }
+
+  /**
+   * The application's connection to the platform is over. Its sessions are not: they run on until their leases run out,
+   * they are closed or revoked. While any of them (or a report about one) needs the platform, the client reconnects as
+   * protocol section 8.1 says - first after a random 1 to 5 s, then with the back-off.
+   */
+  private connectionLost(signaling: SignalingClient, reason: string): void {
+    if (this.closed || this.signaling !== signaling) {
+      return;
+    }
+    if (reason === ErrorCodes.CredentialRevoked) {
+      // Revocation ends the sessions at once; whether the application may still log in, the next login says.
+      void this.endAll(reason);
+    }
+    if (this.reconnecting || !this.needsConnection()) {
+      return;
+    }
+    this.reconnecting = this.reconnect().finally(() => {
+      this.reconnecting = null;
+    });
+  }
+
+  private needsConnection(): boolean {
+    return !this.closed && (this.sessions.size > 0 || this.reports.pending > 0);
+  }
+
+  private async reconnect(): Promise<void> {
+    const backoff = new Backoff(this.options.timing?.random ?? Math.random);
+    let wait = backoff.dropped();
+    while (true) {
+      await this.pause(wait);
+      if (!this.needsConnection()) {
+        return;
+      }
+      try {
+        await this.ensureSignaling();
+        return;
+      } catch (error) {
+        if (this.loginRefusal !== null && FINAL_LOGIN_CODES.includes(this.loginRefusal)) {
+          // The login itself refused: retrying cannot help. Revocation ends the sessions; otherwise they run on until
+          // their leases run out.
+          if (this.loginRefusal !== ErrorCodes.Unauthenticated) {
+            await this.endAll(this.loginRefusal);
+          }
+          return;
+        }
+        wait = backoff.failed(retryAfterOf(error));
+      }
+    }
+  }
+
+  /** Waits `ms`; returns early when the client is closed. */
+  private async pause(ms: number): Promise<void> {
+    const wait = this.options.timing?.wait;
+    if (wait) {
+      await Promise.race([wait(ms), this.stopSignal.promise]);
+    } else {
+      await settledWithin(this.stopSignal.promise, ms);
+    }
   }
 
   /** @internal Takes a message from the signaling connection. A device passes on what concerns the sessions it opened. */
@@ -485,11 +594,24 @@ export class ConnectivitizerClient {
     this.report({ sid: session.info.sessionId, state: 'ended', error: reason, bytesSent: session.bytesSent, bytesReceived: session.bytesReceived });
   }
 
-  /** Keeps a running session authorised by fetching a new grant well before the lease ends. */
+  /**
+   * Keeps a running session authorised by fetching a new grant well before the lease ends. While the control plane
+   * cannot be reached it tries again with the back-off of protocol section 8.1 (each attempt may log in anew), not
+   * every second.
+   */
   private async renewLeases(session: TunnelSession): Promise<void> {
+    const backoff = new Backoff(this.options.timing?.random ?? Math.random);
+    let retryIn: number | null = null;
     while (!session.isEnded && !this.closed) {
       const remaining = session.leaseExpires - this.nowSeconds();
-      const ended = await settledWithin(session.completion, Math.max(remaining / 2, 1) * 1000);
+      const waitMs = retryIn ?? Math.max(remaining / 2, 1) * 1000;
+      const wait = this.options.timing?.wait;
+      // A renewal that failed tries again as soon as a new connection is welcomed (an application's own connection;
+      // a device's calling half waits for the device's connection anyway).
+      const wakeUp = retryIn !== null && !this.device ? [this.welcomed.promise.then(() => false)] : [];
+      const ended = wait
+        ? await Promise.race([wait(waitMs).then(() => false), session.completion.then(() => true), ...wakeUp])
+        : await Promise.race([settledWithin(session.completion, waitMs), ...wakeUp]);
       if (ended || this.closed) {
         return;
       }
@@ -497,12 +619,15 @@ export class ConnectivitizerClient {
         const signaling = await this.ensureSignaling();
         const reply = await signaling.request('lease.request', { sid: session.info.sessionId }, ANSWER_TIMEOUT_MS);
         const token = reply.d?.grant;
-        if (reply.t === 'lease.grant' && typeof token === 'string') {
-          const renewed = this.grants.validateKnown(token, false).grant ?? (await this.grants.validate(token, false)).grant;
-          if (renewed) {
-            await session.renewLease(token, renewed);
-          }
+        const renewed = reply.t === 'lease.grant' && typeof token === 'string'
+          ? this.grants.validateKnown(token, false).grant ?? (await this.grants.validate(token, false)).grant
+          : null;
+        if (!renewed) {
+          throw new ConnectivitizerError(ErrorCodes.GrantInvalid, 'The renewed grant could not be verified.');
         }
+        await session.renewLease(token as string, renewed);
+        backoff.reset();
+        retryIn = null;
       } catch (error) {
         const code = codeOf(error, '');
         const gone: string[] = [ErrorCodes.CredentialRevoked, ErrorCodes.DeviceRevoked, ErrorCodes.Forbidden, ErrorCodes.ServiceDisabled, ErrorCodes.ServiceNotExposed, ErrorCodes.SessionClosed, ErrorCodes.NotFound];
@@ -511,7 +636,9 @@ export class ConnectivitizerClient {
           await session.end(code === ErrorCodes.NotFound || code === ErrorCodes.SessionClosed ? ErrorCodes.SessionRevoked : code);
           return;
         }
-        // Control plane unreachable: keep trying until the lease runs out by itself.
+        // Control plane unreachable, the connection lost, or RATE_LIMITED: keep trying - never before the delay the
+        // control plane named - until the lease runs out by itself.
+        retryIn = backoff.failed(retryAfterOf(error));
       }
     }
   }
@@ -524,14 +651,12 @@ export class ConnectivitizerClient {
     }
   }
 
+  /** Reports to the control plane; what cannot be sent now waits for the next connection (see {@link ReportQueue}). */
   private report(update: Record<string, unknown>): void {
-    try {
-      const signaling = this.device ? this.device.current() : this.signaling;
-      if (signaling?.isOpen) {
-        signaling.send('session.update', update);
-      }
-    } catch {
-      // Reporting is best effort; the session itself is unaffected.
+    this.reports.add(update);
+    if (this.reports.pending > 0 && !this.device && this.signaling && !this.signaling.isOpen) {
+      // Lost while nothing else needed the connection: a report about a session is reason enough to come back.
+      this.connectionLost(this.signaling, ErrorCodes.SignalingUnavailable);
     }
   }
 }

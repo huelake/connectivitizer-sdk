@@ -1,6 +1,6 @@
 // Connectivitizer for React Native apps. The protocol is the TypeScript SDK's (@huelake/connectivitizer);
 // this package adds what a phone runtime does not have built in: UDP sockets and the phone's own
-// addresses (the native module ConnectivitizerNative, on Android), and a secure random source
+// addresses (the native module ConnectivitizerNative, on Android and iOS), and a secure random source
 // (expo-crypto). The app passes nothing of that: only its address, its key and the shared key.
 
 import { requireOptionalNativeModule } from 'expo';
@@ -13,6 +13,7 @@ import {
   reactNativePlatform,
   type UdpSocket,
 } from '@huelake/connectivitizer/react-native';
+import { PACKAGE_VERSION } from './version';
 
 export * from '@huelake/connectivitizer/react-native';
 
@@ -36,7 +37,7 @@ const native = requireOptionalNativeModule<NativeModule>('ConnectivitizerNative'
 
 /**
  * Whether this build can connect peer to peer. False in Expo Go (which cannot contain the native
- * module) and on iOS: sessions then go through the relay, still end-to-end encrypted.
+ * module): sessions then go through the relay, still end-to-end encrypted.
  */
 export const peerToPeerAvailable = (): boolean => native !== null;
 
@@ -91,11 +92,12 @@ let warned = false;
 
 /** The platform of this app: the phone's random source, its WebSocket and fetch, and native UDP where the build has it. */
 export function platform(): Platform {
-  const base = reactNativePlatform({ randomBytes: (length) => getRandomBytes(length) });
+  // The library announced to the control plane is this package, in its own version (the protocol is the SDK's).
+  const base = { ...reactNativePlatform({ randomBytes: (length) => getRandomBytes(length) }), sdkVersion: PACKAGE_VERSION };
   if (native === null) {
     if (!warned) {
       warned = true;
-      console.warn('Connectivitizer: this build has no native module (Expo Go, or iOS). Every session goes through the relay, still end-to-end encrypted.');
+      console.warn('Connectivitizer: this build has no native module (for example Expo Go). Every session goes through the relay, still end-to-end encrypted.');
     }
     return base;
   }
@@ -106,7 +108,7 @@ export function platform(): Platform {
  * An app that connects to devices.
  *
  * ```ts
- * const client = createClient({ apiUrl, auth: { apiKey }, sharedKey });
+ * const client = createClient({ auth: { apiKey }, sharedKey });
  * const session = await client.connect('living-room-lamp', ['api']);
  * ```
  */

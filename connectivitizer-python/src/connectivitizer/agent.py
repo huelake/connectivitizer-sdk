@@ -7,10 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import random
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .api import GrantVerifier, PlatformApi, ReachableDevice, TokenResponse
 from .client import ConnectivitizerClient, SharedKeys, to_keys
@@ -18,12 +17,30 @@ from .direct.attempt import DirectAttempt, peer_reflexive_for
 from .errors import ConnectivitizerError, ErrorCodes, code_of
 from .grants import Capabilities, ConnectionModes, E2eMethods, Grant, Roles, e2e_method_of
 from .platform import Platform
+from .reconnect import Backoff, device_start_delay, retry_after_of
 from .relay_path import RelayPath
 from .session import ConnectionInfo, PeerInfo, SessionParameters, TunnelSession
-from .signaling import Envelope, SignalingClient
+from .signaling import Envelope, ReportQueue, SignalingClient, library_hello
 from .streams import fail, new_future, settle, settled_within, spawn, with_timeout
 
 PATH_TIMEOUT = 12.0
+
+
+def _is_final(code: str, logged_in: bool) -> bool:
+    """Whether a failure ends the agent for good (protocol section 8.1). Only the login itself can say that the
+    device's key is not valid; a signaling connection that does not take a token means logging in again, because a
+    control plane node that cannot (yet) validate a token another node issued must not stop a fleet for good."""
+    # A library the platform no longer accepts stays refused until it is updated.
+    if code in (ErrorCodes.DEVICE_REVOKED, ErrorCodes.IDENTITY_NOT_REGISTERED, ErrorCodes.PROTOCOL_UNSUPPORTED):
+        return True
+    # The login's refusals: 401; 400 INVALID_REQUEST, a name that is not valid; 409 CONFLICT, the name belongs to an
+    # enrolled device. INVALID_REQUEST in reply to hello is not final: a stricter control plane must not stop a fleet.
+    return not logged_in and code in (
+        ErrorCodes.UNAUTHENTICATED,
+        ErrorCodes.CREDENTIAL_REVOKED,
+        ErrorCodes.INVALID_REQUEST,
+        ErrorCodes.CONFLICT,
+    )
 
 
 @dataclass
@@ -54,7 +71,7 @@ class ConnectivitizerAgent:
 
     ::
 
-        agent = ConnectivitizerAgent(api_url, device_key="czd_...", name="nas", shared_key="czs_...",
+        agent = ConnectivitizerAgent(device_key="czd_...", name="nas", shared_key="czs_...",
                                      services={"api": "127.0.0.1:8080"}, log=print)
         await agent.run()   # until agent.stop()
 
@@ -63,7 +80,7 @@ class ConnectivitizerAgent:
 
     def __init__(
         self,
-        api_url: str,
+        api_url: Optional[str] = None,
         *,
         device_key: str,
         name: str,
@@ -74,7 +91,13 @@ class ConnectivitizerAgent:
         agent_version: Optional[str] = None,
         log: Optional[Callable[[str], None]] = None,
         platform: Optional[Platform] = None,
+        _random: Optional[Callable[[], float]] = None,
+        _sleep: Optional[Callable[[float], Awaitable[None]]] = None,
     ) -> None:
+        # For tests: ``_random`` is the random source of the reconnect waits (never of keys), ``_sleep`` how a wait
+        # is waited.
+        self._random = _random
+        self._sleep = _sleep
         self._keys = to_keys(shared_key)
         if not self._keys:
             raise ConnectivitizerError(ErrorCodes.INVALID_REQUEST, "A device needs a shared key: without one nobody can reach it end to end.")
@@ -98,6 +121,8 @@ class ConnectivitizerAgent:
         self._candidates: Dict[str, asyncio.Future] = {}
         self._fallbacks: Dict[str, asyncio.Future] = {}
         self._signaling: Optional[SignalingClient] = None
+        self._reports = ReportQueue(lambda: self._signaling)
+        """``session.update`` messages, also those waiting for the next connection or for the end of a ``RATE_LIMITED`` wait."""
         self._device_id: Optional[str] = None
         self._clock_offset = 0
         self._stopped = False
@@ -117,6 +142,9 @@ class ConnectivitizerAgent:
             _opened=self._forget_negotiation,
             _log=log,
             _now_seconds=self._now_seconds,
+            _grants=self._grants,
+            _random=_random,
+            _sleep=_sleep,
         )
 
     @property
@@ -177,13 +205,20 @@ class ConnectivitizerAgent:
 
     async def run(self) -> None:
         """Runs until :meth:`stop` is called, reconnecting with back-off whenever the connection to the platform
-        is lost. Raises when the platform no longer accepts this device (its key was revoked), because
-        retrying cannot help then."""
+        is lost (protocol section 8.1). Raises when the platform no longer accepts this device (its key was
+        revoked), because retrying cannot help then."""
         self._stop_signal = new_future()
-        backoff = 1.0
+        backoff = Backoff(self._random)
+        # Devices powered on together (after a power cut) must not log in in the same instant.
+        wait = device_start_delay(self._random)
         while not self._stopped:
+            await self._pause(wait)
+            if self._stopped:
+                break
+            logged_in = False
             try:
                 token = await self._api.device_key_token(self._device_key, self._name, self._platform.description, self._agent_version)
+                logged_in = True
                 self._device_id = token.endpoint_id
                 if token.server_time is not None:
                     self._clock_offset = int(token.server_time) - int(time.time())
@@ -194,15 +229,21 @@ class ConnectivitizerAgent:
                     "caps": caps,
                     "agentVersion": self._agent_version,
                     "platform": self._platform.description,
+                    **library_hello(),
                     "services": [{"name": name, "protocol": protocol, "compat": False} for name, (_, _, protocol, _) in self._services.items()],
                 }
                 signaling = await SignalingClient.connect(self._platform, self._api.signal_url, token.access_token, hello)
                 if isinstance(signaling.welcome.get("serverTime"), (int, float)):
                     self._clock_offset = int(signaling.welcome["serverTime"]) - int(time.time())
+                # The keys grants may be signed with now: others are forgotten, a new one is fetched.
+                self._grants.apply_welcome(signaling.welcome.get("grantKeys"))
                 signaling.on_message = lambda message, s=signaling: self._on_signal(s, message)
                 self._signaling = signaling
-                backoff = 1.0
+                backoff.reset()
                 self._connected.set()
+                # Sessions outlive a lost connection: what happened to them meanwhile is reported over the new one.
+                self._reports.flush()
+                self._caller._connection_established()
                 self._log(f"connected to {self._api.base_url} as device {token.slug or self._name}; services: {', '.join(self._services) or '(none)'}")
 
                 done, _ = await asyncio.wait({signaling.closed, self._stop_signal}, return_when=asyncio.FIRST_COMPLETED)
@@ -210,28 +251,51 @@ class ConnectivitizerAgent:
                 if self._stopped:
                     break
                 reason = signaling.closed.result() if signaling.closed.done() else ErrorCodes.SESSION_CLOSED
-                self._log(f"disconnected from the platform ({reason})")
-                if reason in (ErrorCodes.DEVICE_REVOKED, ErrorCodes.CREDENTIAL_REVOKED):
+                if reason == ErrorCodes.DEVICE_REVOKED:
+                    raise ConnectivitizerError(reason, "This device was revoked.")
+                if reason == ErrorCodes.CREDENTIAL_REVOKED:
+                    # The sessions end now; whether the device may still log in, the next login says.
                     await self._end_all_sessions(reason)
                     await self._caller._end_all(reason)
-                    raise ConnectivitizerError(reason, "This device was revoked." if reason == ErrorCodes.DEVICE_REVOKED else "The device key this device logs in with was revoked.")
-            except ConnectivitizerError as error:
-                final = (ErrorCodes.DEVICE_REVOKED, ErrorCodes.CREDENTIAL_REVOKED, ErrorCodes.IDENTITY_NOT_REGISTERED, ErrorCodes.UNAUTHENTICATED, ErrorCodes.INVALID_REQUEST, ErrorCodes.CONFLICT)
-                if error.code in final:
-                    self._log(f"the platform does not accept this device ({error.code})")
-                    self._halt_code = error.code
+                # Another connection of this device took over: two agents started with the same name must not knock
+                # each other off every second. Otherwise a fleet the control plane dropped all at once (a restart)
+                # spreads its logins out.
+                wait = backoff.conflict() if reason == ErrorCodes.CONFLICT else backoff.dropped()
+                self._log(f"disconnected from the platform ({reason}); reconnecting in {round(wait)} s")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                code = code_of(error, ErrorCodes.SIGNALING_UNAVAILABLE)
+                if _is_final(code, logged_in):
+                    if code == ErrorCodes.PROTOCOL_UNSUPPORTED:
+                        needed = getattr(error, "min_protocol", None) or "?"
+                        self._log(f"the platform needs a newer library (protocol revision {needed}): update huelake-connectivitizer")
+                    else:
+                        self._log(f"the platform does not accept this device ({code})")
+                    if code in (ErrorCodes.DEVICE_REVOKED, ErrorCodes.CREDENTIAL_REVOKED):
+                        await self._end_all_sessions(code)
+                        await self._caller._end_all(code)
+                    self._halt_code = code
                     self._halted.set()
                     raise
-                self._log(f"platform unavailable ({error.code}); retrying in {round(backoff)} s")
-            except (OSError, ValueError) as error:
-                self._log(f"platform unavailable ({error}); retrying in {round(backoff)} s")
-            if self._stopped:
-                break
-            # Waits a random time between half and the whole back-off. A fleet refused together (an outage, a restart, the platform
-            # shedding load) must not come back together: with only a little jitter it came back in waves 30 s apart that the
-            # platform could not take, with nothing to do in between.
-            await settled_within(self._stop_signal, backoff / 2 + random.random() * backoff / 2)
-            backoff = min(backoff * 2, 30.0)
+                # A token the signaling connection does not accept is simply not used again: the next attempt logs
+                # in anew. Anything unexpected (an answer that makes no sense) is a passing failure too.
+                wait = backoff.conflict() if logged_in and code == ErrorCodes.CONFLICT else backoff.failed(retry_after_of(error))
+                detail = code if isinstance(error, ConnectivitizerError) else f"{code}: {error!r}"
+                self._log(f"platform unavailable ({detail}); retrying in {round(wait)} s")
+
+    async def _pause(self, seconds: float) -> None:
+        """Waits before the next attempt; returns early when the agent is stopped."""
+        if seconds <= 0 or self._stop_signal is None:
+            return
+        if self._sleep is None:
+            await settled_within(self._stop_signal, seconds)
+            return
+        sleeping = asyncio.ensure_future(self._sleep(seconds))
+        try:
+            await asyncio.wait({sleeping, self._stop_signal}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeping.cancel()
 
     async def stop(self) -> None:
         """Ends all sessions and disconnects from the platform."""
@@ -241,6 +305,7 @@ class ConnectivitizerAgent:
         self._halted.set()
         await asyncio.gather(*(session.close() for session in list(self._sessions.values())), return_exceptions=True)
         await self._caller.close()  # ends the sessions this device opened; the connection stays the device's
+        self._reports.stop()
         await asyncio.sleep(0.05)
         if self._signaling is not None:
             await self._signaling.close()
@@ -359,7 +424,8 @@ class ConnectivitizerAgent:
                 peer_label=peer_label,
                 now_seconds=self._now_seconds,
                 shared_keys=self._keys,
-                validate_renewed_grant=lambda token: self._grants.validate_known(token, False),
+                # A renewal signed with a key id not seen yet fetches the keys (at most once in 30 s), as an offer does.
+                validate_renewed_grant=lambda token: self._grants.validate(token, False),
                 resolve_service=self._resolve_service,
                 **path,
             )
@@ -454,11 +520,7 @@ class ConnectivitizerAgent:
         self._report({"sid": session.info.session_id, "state": "ended", "error": reason, "bytesSent": session.bytes_sent, "bytesReceived": session.bytes_received})
 
     def _report(self, update: Dict[str, Any]) -> None:
-        try:
-            if self._signaling is not None and self._signaling.is_open:
-                self._signaling.send("session.update", {k: v for k, v in update.items() if v is not None})
-        except Exception:
-            pass  # reporting is best effort
+        self._reports.add(update)
 
     async def _end_all_sessions(self, reason: str) -> None:
         await asyncio.gather(*(session.end(reason) for session in list(self._sessions.values())), return_exceptions=True)

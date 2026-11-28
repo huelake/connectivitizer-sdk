@@ -14,7 +14,8 @@ namespace Huelake.Connectivitizer.Client;
 
 public sealed class ConnectivitizerAgentOptions
 {
-    public required Uri ApiUrl { get; init; }
+    /// <summary>Base URL of the Connectivitizer API.</summary>
+    public Uri ApiUrl { get; init; } = ConnectivitizerDefaults.ApiUrl;
 
     /// <summary>An enrolled device: the id it received when it was enrolled.</summary>
     public string? DeviceId { get; init; }
@@ -84,6 +85,12 @@ public sealed class ConnectivitizerAgentOptions
 
     /// <summary>Receives one line per noteworthy event (connected, session accepted, refused, …).</summary>
     public Action<string>? Log { get; init; }
+
+    /// <summary>Tests: the random numbers (0 to 1) the waits between attempts are drawn with.</summary>
+    internal Func<double>? Random { get; init; }
+
+    /// <summary>Tests: how the agent waits between attempts. <see cref="Task.Delay(TimeSpan, CancellationToken)"/> by default.</summary>
+    internal Func<TimeSpan, CancellationToken, Task>? Delay { get; init; }
 }
 
 /// <summary>
@@ -158,6 +165,9 @@ public sealed class ConnectivitizerAgent : IAsyncDisposable
         });
     }
 
+    /// <summary>The key ids grants are verified with on this device right now (protocol section 11.6).</summary>
+    internal IReadOnlyCollection<string> KnownGrantKeys => _grants.KnownKeyIds;
+
     /// <summary>True while the device is connected to the platform and can be reached.</summary>
     public bool IsConnected => _signaling is { Closed.IsCompleted: false };
 
@@ -206,22 +216,44 @@ public sealed class ConnectivitizerAgent : IAsyncDisposable
 
     /// <summary>
     /// Runs until cancelled, reconnecting with back-off whenever the connection to the platform is
-    /// lost. Throws <see cref="PlatformException"/> when the platform no longer accepts this device
-    /// (it was revoked), because retrying cannot help then.
+    /// lost (protocol section 8.1). Throws <see cref="PlatformException"/> when the platform no longer
+    /// accepts this device - the login is refused as unknown or revoked, or the connection is closed
+    /// because the device was revoked - because retrying cannot help then.
     /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken = default)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         CancellationToken stop = linked.Token;
-        TimeSpan backoff = TimeSpan.FromSeconds(1);
+        // Every wait is random: a fleet refused or dropped together (an outage, a restart, the platform shedding load) must not
+        // come back together. With only a little jitter it came back in waves 30 s apart that the platform could not take.
+        var backoff = new ReconnectBackoff(_options.Random);
+        Func<TimeSpan, CancellationToken, Task> delay = _options.Delay ?? Task.Delay;
 
-        while (!stop.IsCancellationRequested)
+        // Devices powered on together (after a power cut) do not all log in in the same instant.
+        TimeSpan wait = backoff.FirstLogin();
+        while (true)
         {
             try
             {
+                await delay(wait, stop).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            if (stop.IsCancellationRequested)
+            {
+                break;
+            }
+
+            bool loggedIn = false;
+            try
+            {
+                // A new token for every connection: one the signaling channel did not take is not tried again.
                 TokenResponse token = _options.DeviceKey is { } deviceKey
                     ? await _api.GetDeviceKeyTokenAsync(deviceKey, _options.DeviceName!, _options.Identity, RuntimeInformation.OSDescription, _options.AgentVersion, stop).ConfigureAwait(false)
                     : await _api.GetDeviceTokenAsync(_options.DeviceId!, _options.AuthKey!, stop).ConfigureAwait(false);
+                loggedIn = true;
                 _deviceId = token.EndpointId;
                 var signaling = new SignalingClient { OnMessage = OnSignalAsync };
                 await using (signaling.ConfigureAwait(false))
@@ -236,47 +268,54 @@ public sealed class ConnectivitizerAgent : IAsyncDisposable
                     }, stop).ConfigureAwait(false);
 
                     _signaling = signaling;
-                    backoff = TimeSpan.FromSeconds(1);
+                    // The keys grants may be signed with now (protocol section 11.6).
+                    _grants.Learn(signaling.Welcome?.GrantKeys);
+                    backoff.Welcomed();
                     _connected.TrySetResult();
                     Log($"connected to {_api.BaseUrl} as device {_options.DeviceName ?? _deviceId}; services: {string.Join(", ", _services.Names.DefaultIfEmpty("(none)"))}");
 
                     string reason = await signaling.Closed.WaitAsync(stop).ConfigureAwait(false);
                     _connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    Log($"disconnected from the platform ({reason})");
                     if (reason is ErrorCodes.DeviceRevoked or ErrorCodes.CredentialRevoked)
                     {
+                        Log($"disconnected from the platform ({reason})");
                         await EndAllSessionsAsync(reason).ConfigureAwait(false);
                         await _caller.EndAllAsync(reason).ConfigureAwait(false);
-                        throw new PlatformException(reason, reason == ErrorCodes.DeviceRevoked ? "This device was revoked." : "The device key this device logs in with was revoked.");
+                        if (reason == ErrorCodes.DeviceRevoked)
+                        {
+                            throw new PlatformException(reason, "This device was revoked.");
+                        }
+                        // A revoked device key: the next login says so for good.
                     }
+                    // Another connection of this device took over (two agents with the same device key, say): not every second.
+                    wait = reason == ErrorCodes.Conflict ? backoff.Conflict() : backoff.Lost();
+                    Log($"disconnected from the platform ({reason}); reconnecting in {wait.TotalSeconds:F0} s");
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {
                 break;
             }
-            catch (PlatformException ex) when (ex.ErrorCode is ErrorCodes.DeviceRevoked or ErrorCodes.CredentialRevoked or ErrorCodes.IdentityNotRegistered or ErrorCodes.Unauthenticated)
+            catch (PlatformException ex) when (!loggedIn && ex.ErrorCode is ErrorCodes.Unauthenticated or ErrorCodes.CredentialRevoked or ErrorCodes.DeviceRevoked
+                    or ErrorCodes.InvalidRequest or ErrorCodes.Conflict
+                || ex.ErrorCode is ErrorCodes.DeviceRevoked or ErrorCodes.IdentityNotRegistered or ErrorCodes.ProtocolUnsupported)
             {
-                Log($"the platform does not accept this device ({ex.ErrorCode})");
+                // Only the login itself (or a revoked device) is final: 401; 400 INVALID_REQUEST, a name that is not valid;
+                // 409 CONFLICT, the name belongs to an enrolled device. A token the signaling channel does not take may be one that a
+                // control plane node cannot validate yet: that must not stop a fleet for good. A library the platform no
+                // longer accepts (PROTOCOL_UNSUPPORTED) stays refused until it is updated, so trying again is pointless.
+                Log(ex.ErrorCode == ErrorCodes.ProtocolUnsupported
+                    ? $"the platform needs a newer library (protocol revision {ex.MinProtocol?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?"}, this one implements {SdkInfo.Protocol}): update Huelake.Connectivitizer.Client"
+                    : $"the platform does not accept this device ({ex.ErrorCode})");
                 throw;
             }
             catch (PlatformException ex)
             {
-                Log($"platform unavailable ({ex.ErrorCode}); retrying in {backoff.TotalSeconds:F0} s");
+                wait = backoff.Failed(ex.RetryAfter);
+                Log(loggedIn && ex.ErrorCode == ErrorCodes.Unauthenticated
+                    ? $"the signaling channel did not accept the token; logging in again in {wait.TotalSeconds:F0} s"
+                    : $"platform unavailable ({ex.ErrorCode}); retrying in {wait.TotalSeconds:F0} s");
             }
-
-            try
-            {
-                // Waits a random time between half and the whole back-off. A fleet refused together (an outage, a restart, the platform
-                // shedding load) must not come back together: with only a little jitter it came back in waves 30 s apart that the
-                // platform could not take, with nothing to do in between.
-                await Task.Delay(backoff / 2 + TimeSpan.FromMilliseconds(Random.Shared.NextDouble() * backoff.TotalMilliseconds / 2), stop).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            backoff = TimeSpan.FromSeconds(Math.Min(backoff.TotalSeconds * 2, 30));
         }
     }
 
@@ -427,7 +466,7 @@ public sealed class ConnectivitizerAgent : IAsyncDisposable
                 GrantToken = offer.GrantToken,
                 Grant = grant,
                 Services = _compatibilityServices,
-                ValidateRenewedGrant = token => _grants.Validate(token, GrantAudiences.Agent, forSessionStart: false),
+                ValidateRenewedGrant = (token, cancellationToken) => _grants.ValidateAsync(token, GrantAudiences.Agent, forSessionStart: false, cancellationToken),
                 Transport = PathTransports.RelayWs,
             }, stop).ConfigureAwait(false);
         }
@@ -475,7 +514,7 @@ public sealed class ConnectivitizerAgent : IAsyncDisposable
                         GrantToken = offer.GrantToken,
                         Grant = grant,
                         Services = _services,
-                        ValidateRenewedGrant = token => _grants.Validate(token, GrantAudiences.Agent, forSessionStart: false),
+                        ValidateRenewedGrant = (token, cancellationToken) => _grants.ValidateAsync(token, GrantAudiences.Agent, forSessionStart: false, cancellationToken),
                         LocalCandidatesHash = attempt.LocalCandidatesHash,
                         RemoteCandidatesHash = attempt.RemoteCandidatesHash,
                         PeerAddress = path.PeerAddress,
@@ -525,7 +564,7 @@ public sealed class ConnectivitizerAgent : IAsyncDisposable
             GrantToken = offer.GrantToken,
             Grant = grant,
             Services = _services,
-            ValidateRenewedGrant = token => _grants.Validate(token, GrantAudiences.Agent, forSessionStart: false),
+            ValidateRenewedGrant = (token, cancellationToken) => _grants.ValidateAsync(token, GrantAudiences.Agent, forSessionStart: false, cancellationToken),
         }, stop).ConfigureAwait(false);
     }
 

@@ -7,6 +7,7 @@ import tls from 'node:tls';
 import { isIpv6, normalizeHost } from '../core/direct/addresses.js';
 import { ConnectivitizerError, ErrorCodes } from '../core/errors.js';
 import type { Platform, UdpSocket, WebSocketConnection } from '../core/platform.js';
+import { parseRetryAfter } from '../core/reconnect.js';
 import { type ByteStream, ChunkQueue } from '../core/streams.js';
 import { isGlobalIpv6 } from '../core/direct/addresses.js';
 import { StreamWebSocket, WebSocketRefusedError } from '../core/websocket.js';
@@ -18,6 +19,9 @@ export interface NodePlatformOptions {
   /** Offer loopback addresses for peer-to-peer connections. Only useful when both endpoints run on the same machine. */
   includeLoopback?: boolean;
 }
+
+/** How long connecting to the platform (TCP and TLS) may take before the attempt counts as failed. */
+const CONNECT_TIMEOUT_MS = 15_000;
 
 /** How much received data may wait for its reader before the socket is told to pause. */
 const READ_BACKLOG_BYTES = 1024 * 1024;
@@ -77,9 +81,14 @@ function connectSocket(url: URL, options: NodePlatformOptions): Promise<net.Sock
     const socket = secure
       ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host, ca: options.ca, ALPNProtocols: ['http/1.1'] })
       : net.connect({ host, port });
-    const onError = (error: Error) => reject(error);
+    const timer = setTimeout(() => socket.destroy(new Error(`${host}:${port} did not answer within ${CONNECT_TIMEOUT_MS / 1000} s.`)), CONNECT_TIMEOUT_MS);
+    const onError = (error: Error) => {
+      clearTimeout(timer);
+      reject(error);
+    };
     socket.once('error', onError);
     socket.once(secure ? 'secureConnect' : 'connect', () => {
+      clearTimeout(timer);
       socket.off('error', onError);
       socket.setNoDelay(true);
       resolve(socket);
@@ -103,7 +112,9 @@ async function connectWebSocket(url: string, headers: Record<string, string>, op
       // The platform names its reason in a header (the relay) or leaves it to the status (signaling).
       const named = error.headers.get('cz-error');
       const code = named ?? (error.status === 401 ? ErrorCodes.Unauthenticated : error.status === 403 ? ErrorCodes.Forbidden : ErrorCodes.RelayRejected);
-      throw new ConnectivitizerError(code, `The server refused the connection (HTTP ${error.status}${named ? `, ${named}` : ''}).`);
+      throw new ConnectivitizerError(code, `The server refused the connection (HTTP ${error.status}${named ? `, ${named}` : ''}).`, {
+        retryAfter: error.status === 503 ? parseRetryAfter(error.headers.get('retry-after')) : undefined,
+      });
     }
     throw error;
   }
@@ -183,10 +194,11 @@ function bindUdpFamily(type: 'udp4' | 'udp6'): Promise<UdpSocket> {
 export function nodePlatform(options: NodePlatformOptions = {}): Platform {
   return {
     description: `node ${process.version} ${process.platform}`,
+    sdk: 'js',
     randomBytes: (length) => new Uint8Array(randomBytes(length)),
     fetch: async (url, init) => {
       const response = await fetch(url, init);
-      return { status: response.status, text: () => response.text() };
+      return { status: response.status, text: () => response.text(), header: (name) => response.headers.get(name) };
     },
     connectWebSocket: (url, headers) => connectWebSocket(url, headers, options),
     udp: {

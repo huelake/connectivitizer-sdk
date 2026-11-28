@@ -6,9 +6,10 @@ import { ConnectivitizerError, ErrorCodes, codeOf } from './errors.js';
 import { Capabilities, ConnectionModes, E2eMethods, Roles, type SessionGrant, e2eMethodOf } from './grants.js';
 import { type SharedKey, parseSharedKey } from './noise.js';
 import type { Platform } from './platform.js';
+import { Backoff, type ReconnectTiming, deviceStartDelay, retryAfterOf } from './reconnect.js';
 import { RelayPath } from './relayPath.js';
 import { type ConnectionInfo, type PeerInfo, type ServiceResolution, type SessionParameters, TunnelSession } from './session.js';
-import { type SignalConnectGrant, type SignalEnvelope, type SignalPeer, SignalingClient } from './signaling.js';
+import { ReportQueue, type SignalConnectGrant, type SignalEnvelope, type SignalPeer, SignalingClient, libraryHello } from './signaling.js';
 import { Deferred, delay, settledWithin, withTimeout } from './streams.js';
 
 /** A local service a device exposes. The target never leaves the device. */
@@ -22,7 +23,8 @@ export interface ServiceOptions {
 }
 
 export interface AgentOptions {
-  apiUrl: string;
+  /** Base URL of the Connectivitizer API. */
+  apiUrl?: string;
 
   /** A device key of the workspace (`czd_…`). The first login under `name` creates the device. */
   deviceKey?: string;
@@ -60,9 +62,30 @@ export interface AgentOptions {
   certificates?: CertificateSupport & { trusts(fingerprint: string): boolean };
 
   platform: Platform;
+
+  /** @internal For tests: the random source and the waiting of the reconnect back-off. */
+  timing?: ReconnectTiming;
 }
 
 const PATH_TIMEOUT_MS = 12_000;
+
+/**
+ * Whether a failure ends the agent for good (protocol section 8.1). Only the login itself can say that the device's
+ * key is not valid; a signaling connection that does not take a token means logging in again, because a control plane
+ * node that cannot (yet) validate a token another node issued must not stop a fleet for good.
+ */
+function isFinal(code: string, loggedIn: boolean): boolean {
+  // A library the platform no longer accepts stays refused until it is updated.
+  if (code === ErrorCodes.DeviceRevoked || code === ErrorCodes.IdentityNotRegistered || code === ErrorCodes.ProtocolUnsupported) {
+    return true;
+  }
+  // The login's refusals: 401; 400 INVALID_REQUEST, a name that is not valid; 409 CONFLICT, the name belongs to an
+  // enrolled device. INVALID_REQUEST in reply to hello is not final: a stricter control plane must not stop a fleet.
+  return (
+    !loggedIn &&
+    (code === ErrorCodes.Unauthenticated || code === ErrorCodes.CredentialRevoked || code === ErrorCodes.InvalidRequest || code === ErrorCodes.Conflict)
+  );
+}
 
 function toKeys(value: AgentOptions['sharedKey']): SharedKey[] {
   if (value === undefined) {
@@ -100,6 +123,8 @@ export class ConnectivitizerAgent {
   private readonly candidates = new Map<string, Deferred<Uint8Array>>();
   private readonly fallbacks = new Map<string, Deferred<string>>();
   private signaling: SignalingClient | null = null;
+  /** `session.update` messages, also those waiting for the next connection or for the end of a `RATE_LIMITED` wait. */
+  private readonly reports = new ReportQueue(() => this.signaling);
   private deviceId: string | null = null;
   private clockOffset = 0;
   private stopped = false;
@@ -136,11 +161,13 @@ export class ConnectivitizerAgent {
         stunServers: options.stunServers,
         certificates: options.certificates,
         platform: options.platform,
+        timing: options.timing,
       },
       {
         connected: () => this.currentSignaling(),
         current: () => this.signaling,
         nowSeconds: () => this.nowSeconds(),
+        grants: this.grants,
         opened: (sessionId) => {
           this.candidates.delete(sessionId);
           this.fallbacks.delete(sessionId);
@@ -191,16 +218,25 @@ export class ConnectivitizerAgent {
   }
 
   /**
-   * Runs until {@link stop} is called, reconnecting with back-off whenever the connection to the
-   * platform is lost. Rejects when the platform no longer accepts this device (its key was
-   * revoked), because retrying cannot help then.
+   * Runs until {@link stop} is called, reconnecting with back-off whenever the connection to the platform is lost
+   * (protocol section 8.1). Rejects when the platform no longer accepts this device (its key was revoked), because
+   * retrying cannot help then.
    */
   async run(): Promise<void> {
-    let backoff = 1000;
+    const random = this.options.timing?.random ?? Math.random;
+    const backoff = new Backoff(random);
+    // Devices powered on together (after a power cut) must not log in in the same instant.
+    let wait = deviceStartDelay(random);
     while (!this.stopped) {
+      await this.pause(wait);
+      if (this.stopped) {
+        break;
+      }
+      let loggedIn = false;
       try {
         const certificates = this.options.certificates;
         const token = await this.login();
+        loggedIn = true;
         this.deviceId = token.endpointId;
         if (typeof token.serverTime === 'number') {
           this.clockOffset = token.serverTime - Math.floor(Date.now() / 1000);
@@ -221,15 +257,21 @@ export class ConnectivitizerAgent {
           fp: certificates?.fingerprint,
           agentVersion: this.options.agentVersion,
           platform: this.options.platform.description,
+          ...libraryHello(this.options.platform),
           services: [...this.services.entries()].map(([name, service]) => ({ name, protocol: service.protocol, compat: false })),
         });
         if (typeof signaling.welcome.serverTime === 'number') {
           this.clockOffset = signaling.welcome.serverTime - Math.floor(Date.now() / 1000);
         }
+        // The keys grants may be signed with now: others are forgotten, a new one is fetched.
+        this.grants.applyWelcome(signaling.welcome.grantKeys);
         signaling.onMessage = (message) => this.onSignal(signaling, message);
         this.signaling = signaling;
-        backoff = 1000;
+        backoff.reset();
         this.connected.resolve();
+        // Sessions outlive a lost connection: what happened to them meanwhile is reported over the new one.
+        this.reports.flush();
+        this.caller.connectionEstablished();
         this.log(`connected to ${this.api.baseUrl} as device ${token.slug ?? this.options.name ?? token.endpointId}; services: ${[...this.services.keys()].join(', ') || '(none)'}`);
 
         const reason = await Promise.race([signaling.closed, this.stopSignal.promise.then(() => ErrorCodes.SessionClosed)]);
@@ -237,30 +279,50 @@ export class ConnectivitizerAgent {
         if (this.stopped) {
           break;
         }
-        this.log(`disconnected from the platform (${reason})`);
-        if (reason === ErrorCodes.DeviceRevoked || reason === ErrorCodes.CredentialRevoked) {
+        if (reason === ErrorCodes.DeviceRevoked) {
+          throw new ConnectivitizerError(reason, 'This device was revoked.');
+        }
+        if (reason === ErrorCodes.CredentialRevoked) {
+          // The sessions end now; whether the device may still log in, the next login says.
           await this.endAllSessions(reason);
           await this.caller.endAll(reason);
-          throw new ConnectivitizerError(reason, reason === ErrorCodes.DeviceRevoked ? 'This device was revoked.' : 'The device key this device logs in with was revoked.');
         }
+        // Another connection of this device took over: two agents started with the same name must not knock each other
+        // off every second. Otherwise a fleet the control plane dropped all at once (a restart) spreads its logins out.
+        wait = reason === ErrorCodes.Conflict ? backoff.conflict() : backoff.dropped();
+        this.log(`disconnected from the platform (${reason}); reconnecting in ${Math.round(wait / 1000)} s`);
       } catch (error) {
         const code = codeOf(error, ErrorCodes.SignalingUnavailable);
-        const final: string[] = [ErrorCodes.DeviceRevoked, ErrorCodes.CredentialRevoked, ErrorCodes.IdentityNotRegistered, ErrorCodes.Unauthenticated, ErrorCodes.InvalidRequest, ErrorCodes.Conflict];
-        if (final.includes(code)) {
-          this.log(`the platform does not accept this device (${code})`);
+        if (isFinal(code, loggedIn)) {
+          this.log(
+            code === ErrorCodes.ProtocolUnsupported
+              ? `the platform needs a newer library (protocol revision ${(error as ConnectivitizerError).minProtocol ?? '?'}): update @huelake/connectivitizer`
+              : `the platform does not accept this device (${code})`,
+          );
+          if (code === ErrorCodes.DeviceRevoked || code === ErrorCodes.CredentialRevoked) {
+            await this.endAllSessions(code);
+            await this.caller.endAll(code);
+          }
           this.over.resolve(error);
           throw error;
         }
-        this.log(`platform unavailable (${code}); retrying in ${Math.round(backoff / 1000)} s`);
+        // A token the signaling connection does not accept is simply not used again: the next attempt logs in anew.
+        wait = loggedIn && code === ErrorCodes.Conflict ? backoff.conflict() : backoff.failed(retryAfterOf(error));
+        this.log(`platform unavailable (${code}); retrying in ${Math.round(wait / 1000)} s`);
       }
-      if (this.stopped) {
-        break;
-      }
-      // Waits a random time between half and the whole back-off. A fleet refused together (an outage, a restart, the platform
-      // shedding load) must not come back together: with only a little jitter it came back in waves 30 s apart that the
-      // platform could not take, with nothing to do in between.
-      await settledWithin(this.stopSignal.promise, backoff / 2 + Math.floor((Math.random() * backoff) / 2));
-      backoff = Math.min(backoff * 2, 30_000);
+    }
+  }
+
+  /** Waits before the next attempt; returns early when the agent is stopped. */
+  private async pause(ms: number): Promise<void> {
+    if (ms <= 0) {
+      return;
+    }
+    const wait = this.options.timing?.wait;
+    if (wait) {
+      await Promise.race([wait(ms), this.stopSignal.promise]);
+    } else {
+      await settledWithin(this.stopSignal.promise, ms);
     }
   }
 
@@ -273,6 +335,7 @@ export class ConnectivitizerAgent {
     this.over.resolve(null);
     await Promise.all([...this.sessions.values()].map((session) => session.close()));
     await this.caller.close();
+    this.reports.stop();
     await delay(50);
     this.signaling?.close();
     this.stopSignal.resolve();
@@ -460,7 +523,8 @@ export class ConnectivitizerAgent {
       sharedKeys: bySharedKey ? this.keys : undefined,
       certificateLayer: bySharedKey ? undefined : this.options.certificates?.layerFor(offer.peer.name ?? offer.peer.id, offer.peer, grant),
       peerLabel: offer.peer.name ?? offer.peer.id,
-      validateRenewedGrant: (token) => this.grants.validateKnown(token, false),
+      // A renewal signed with a key id not seen yet fetches the keys (at most once in 30 s), as an offer does.
+      validateRenewedGrant: (token) => this.grants.validate(token, false),
       resolveService: (service, peer) => this.resolveService(service, peer),
       nowSeconds: () => this.nowSeconds(),
     };
@@ -536,13 +600,7 @@ export class ConnectivitizerAgent {
   }
 
   private report(update: Record<string, unknown>): void {
-    try {
-      if (this.signaling?.isOpen) {
-        this.signaling.send('session.update', update);
-      }
-    } catch {
-      // Reporting is best effort.
-    }
+    this.reports.add(update);
   }
 
   private async endAllSessions(reason: string): Promise<void> {

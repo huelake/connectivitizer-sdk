@@ -27,6 +27,8 @@ export interface UdpSocket {
 export interface HttpResponse {
   status: number;
   text(): Promise<string>;
+  /** A response header (any case), where the adapter can read them; the SDK reads `Retry-After`. */
+  header?(name: string): string | null | undefined;
 }
 
 /**
@@ -63,4 +65,10 @@ export interface Platform {
 
   /** A short description of the runtime, shown in the web app next to a device. */
   description?: string;
+
+  /** The library announced in `hello` (protocol section 8): `js`, or `react-native` from the React Native adapter. */
+  sdk?: string;
+
+  /** The version of that library, where it is not this package's own (the React Native package sets its own). */
+  sdkVersion?: string;
 }
